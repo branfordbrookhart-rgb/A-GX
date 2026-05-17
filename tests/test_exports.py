@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+from io import BytesIO
+
+import pandas as pd
+from openpyxl import load_workbook
+
+from strategy_tool import storage
+from strategy_tool import exports
+from strategy_tool.exports import build_excel_report, build_sweep_excel_report
+from strategy_tool.models import BacktestParams, BacktestResult
+
+
+def test_excel_report_includes_benchmark_sheet(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    storage.upsert_table(
+        "index_prices",
+        pd.DataFrame(
+            [
+                {"ts_code": "000300.SH", "trade_date": "20240102", "close": 100.0},
+                {"ts_code": "000300.SH", "trade_date": "20240105", "close": 120.0},
+            ]
+        ),
+        ["ts_code", "trade_date"],
+    )
+    result = BacktestResult(
+        layer="full",
+        layer_label="完整止盈止损",
+        trades=pd.DataFrame(),
+        signals=pd.DataFrame(),
+        funnel=pd.DataFrame(),
+        logs=pd.DataFrame(),
+        metrics={"max_capital_return": 0.25},
+        equity_curve=pd.DataFrame(),
+    )
+    params = BacktestParams(
+        observation_start="20240101",
+        observation_end="20240101",
+        buy_start="20240101",
+        buy_end="20240105",
+        trade_end="20240106",
+    )
+
+    workbook = load_workbook(BytesIO(build_excel_report(result, params=params)))
+
+    assert "基准对比" in workbook.sheetnames
+    rows = list(workbook["基准对比"].iter_rows(values_only=True))
+    assert rows[0][:4] == ("基准", "代码", "起始日期", "起始点位")
+    assert rows[1][1] == "000300.SH"
+    assert round(rows[1][6], 4) == 0.2
+    assert round(rows[1][9], 4) == 0.05
+
+
+def test_sweep_excel_report_exports_all_combination_details(monkeypatch):
+    monkeypatch.setattr(
+        exports,
+        "benchmark_report",
+        lambda *_args, **_kwargs: pd.DataFrame([{"基准": "沪深300", "代码": "000300.SH"}]),
+    )
+    params_by_id = {
+        1: _params("20240101", x_pct=50),
+        2: _params("20240102", x_pct=60),
+    }
+    results = {
+        1: _result("000001.SZ", 0.10),
+        2: _result("000002.SZ", 0.20),
+    }
+    summary = pd.DataFrame(
+        [
+            {
+                "run_id": 1,
+                "参数组合": "#1",
+                "x_pct": 50,
+                "take_profit_pct": 20,
+                "stop_loss_pct": None,
+                "liquidity_amount_yuan": 30_000_000,
+                "annualized_return": 0.10,
+                "max_capital_return": 0.12,
+            },
+            {
+                "run_id": 2,
+                "参数组合": "#2",
+                "x_pct": 60,
+                "take_profit_pct": 25,
+                "stop_loss_pct": 10,
+                "liquidity_amount_yuan": 50_000_000,
+                "annualized_return": 0.20,
+                "max_capital_return": 0.18,
+            },
+        ]
+    )
+
+    workbook = load_workbook(
+        BytesIO(
+            build_sweep_excel_report(
+                summary,
+                results[1],
+                params_by_id[1],
+                all_results=results,
+                params_by_id=params_by_id,
+            )
+        )
+    )
+
+    for sheet_name in ["全部信号漏斗", "全部交易明细", "全部剔除日志", "全部收益曲线", "全部基准对比"]:
+        assert sheet_name in workbook.sheetnames
+        rows = list(workbook[sheet_name].iter_rows(values_only=True))
+        assert rows[0][:2] == ("序号", "参数组合")
+        assert {row[0] for row in rows[1:]} == {1, 2}
+    assert "所选核心指标" not in workbook.sheetnames
+    assert "所选信号漏斗" not in workbook.sheetnames
+    assert "所选交易明细" not in workbook.sheetnames
+    assert "所选剔除日志" not in workbook.sheetnames
+    assert "所选收益曲线" not in workbook.sheetnames
+    assert "所选基准对比" not in workbook.sheetnames
+
+
+def test_sweep_excel_report_ranking_headers_are_chinese():
+    summary = pd.DataFrame(
+        [
+            {
+                "run_id": 1,
+                "参数组合": "#1",
+                "x_pct": 50,
+                "take_profit_pct": 20,
+                "stop_loss_pct": None,
+                "liquidity_amount_yuan": 30_000_000,
+                "annualized_return": 0.10,
+                "max_capital_return": 0.12,
+            }
+        ]
+    )
+    result = _result("000001.SZ", 0.10)
+
+    workbook = load_workbook(BytesIO(build_sweep_excel_report(summary, result, _params("20240101"))))
+
+    headers = [cell.value for cell in workbook["参数排行"][1]]
+    assert "序号" in headers
+    assert "x%" in headers
+    assert "账户年化收益率" in headers
+    assert "run_id" not in headers
+    assert "x_pct" not in headers
+    assert "annualized_return" not in headers
+
+
+def _params(observation_start: str, x_pct: float = 50) -> BacktestParams:
+    return BacktestParams(
+        observation_start=observation_start,
+        observation_end="20240131",
+        buy_start="20240201",
+        buy_end="20240229",
+        trade_end="20240331",
+        x_pct=x_pct,
+    )
+
+
+def _result(ts_code: str, annualized_return: float) -> BacktestResult:
+    return BacktestResult(
+        layer="full",
+        layer_label="完整止盈止损",
+        trades=pd.DataFrame([{"ts_code": ts_code, "name": "测试股票", "net_return": 0.1}]),
+        signals=pd.DataFrame(),
+        funnel=pd.DataFrame([{"stage": "候选", "count": 1}]),
+        logs=pd.DataFrame([{"ts_code": ts_code, "stage": "流动性", "reason": "测试"}]),
+        metrics={
+            "annualized_return": annualized_return,
+            "max_capital_return": annualized_return,
+        },
+        equity_curve=pd.DataFrame([{"date": "20240301", "net_pnl": 100.0}]),
+    )

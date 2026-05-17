@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+from io import BytesIO
+from typing import Dict, Mapping, Optional
+
+import pandas as pd
+
+from .display import (
+    EQUITY_COLUMN_LABELS,
+    FUNNEL_COLUMN_LABELS,
+    LOG_COLUMN_LABELS,
+    TRADE_COLUMN_LABELS,
+    metrics_to_chinese,
+    rename_columns,
+)
+from .models import BacktestResult
+from .storage import benchmark_report
+
+
+SWEEP_SUMMARY_COLUMN_LABELS = {
+    "run_id": "序号",
+    "参数组合": "参数组合",
+    "观察期开始": "观察期开始",
+    "观察期结束": "观察期结束",
+    "买入期开始": "买入期开始",
+    "买入期结束": "买入期结束",
+    "交易截止日": "交易截止日",
+    "x_pct": "x%",
+    "take_profit_pct": "止盈%",
+    "stop_loss_pct": "止损%",
+    "liquidity_amount_yuan": "成交额阈值(元)",
+    "trade_count": "交易数",
+    "total_pnl": "总净收益",
+    "max_capital_used": "最大资金占用",
+    "max_capital_return": "最大资金收益率",
+    "annualized_return": "账户年化收益率",
+    "win_rate": "胜率",
+    "profit_loss_ratio": "盈亏比",
+    "max_drawdown": "最大回撤",
+}
+
+SWEEP_CONTEXT_COLUMNS = [
+    "序号",
+    "参数组合",
+    "观察期开始",
+    "观察期结束",
+    "买入期开始",
+    "买入期结束",
+    "交易截止日",
+    "x%",
+    "止盈%",
+    "止损%",
+    "成交额阈值(元)",
+]
+
+
+def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
+
+
+def build_excel_report(
+    result: BacktestResult,
+    decomposition: Optional[Dict[str, BacktestResult]] = None,
+    params=None,
+) -> bytes:
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        pd.DataFrame([metrics_to_chinese(result.metrics)]).to_excel(
+            writer, "核心指标", index=False
+        )
+        rename_columns(result.funnel, FUNNEL_COLUMN_LABELS).to_excel(
+            writer, "信号漏斗", index=False
+        )
+        rename_columns(result.trades, TRADE_COLUMN_LABELS).to_excel(
+            writer, "交易明细", index=False
+        )
+        rename_columns(result.logs, LOG_COLUMN_LABELS).to_excel(
+            writer, "剔除日志", index=False
+        )
+        rename_columns(result.equity_curve, EQUITY_COLUMN_LABELS).to_excel(
+            writer, "收益曲线", index=False
+        )
+        if params is not None:
+            benchmark = benchmark_report(
+                params.buy_start,
+                params.trade_end,
+                float(result.metrics.get("max_capital_return", 0.0)),
+            )
+            benchmark.to_excel(writer, "基准对比", index=False)
+        if decomposition:
+            rows = [
+                {"层级": item.layer_label, **metrics_to_chinese(item.metrics)}
+                for item in decomposition.values()
+            ]
+            pd.DataFrame(rows).to_excel(writer, "策略拆解", index=False)
+    return output.getvalue()
+
+
+def build_sweep_excel_report(
+    summary: pd.DataFrame,
+    selected_result: BacktestResult,
+    selected_params=None,
+    all_results: Optional[Mapping[int, BacktestResult]] = None,
+    params_by_id: Optional[Mapping[int, object]] = None,
+) -> bytes:
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        _format_sweep_summary_for_excel(summary).to_excel(writer, "参数排行", index=False)
+        if all_results and params_by_id:
+            _combined_result_sheet(
+                all_results,
+                params_by_id,
+                "funnel",
+                FUNNEL_COLUMN_LABELS,
+            ).to_excel(writer, "全部信号漏斗", index=False)
+            _combined_result_sheet(
+                all_results,
+                params_by_id,
+                "trades",
+                TRADE_COLUMN_LABELS,
+            ).to_excel(writer, "全部交易明细", index=False)
+            _combined_result_sheet(
+                all_results,
+                params_by_id,
+                "logs",
+                LOG_COLUMN_LABELS,
+            ).to_excel(writer, "全部剔除日志", index=False)
+            _combined_result_sheet(
+                all_results,
+                params_by_id,
+                "equity_curve",
+                EQUITY_COLUMN_LABELS,
+            ).to_excel(writer, "全部收益曲线", index=False)
+            _combined_benchmark_sheet(all_results, params_by_id).to_excel(
+                writer,
+                "全部基准对比",
+                index=False,
+            )
+    return output.getvalue()
+
+
+def _format_sweep_summary_for_excel(summary: pd.DataFrame) -> pd.DataFrame:
+    if summary is None or summary.empty:
+        return pd.DataFrame(columns=list(SWEEP_SUMMARY_COLUMN_LABELS.values()))
+    ordered_columns = [
+        column for column in SWEEP_SUMMARY_COLUMN_LABELS if column in summary.columns
+    ]
+    display = summary[ordered_columns].rename(columns=SWEEP_SUMMARY_COLUMN_LABELS)
+    if "止损%" in display.columns:
+        display["止损%"] = display["止损%"].map(
+            lambda value: "无" if value is None or pd.isna(value) else value
+        )
+    return display
+
+
+def _combined_result_sheet(
+    all_results: Mapping[int, BacktestResult],
+    params_by_id: Mapping[int, object],
+    result_attr: str,
+    labels: Mapping[str, str],
+) -> pd.DataFrame:
+    frames = []
+    for run_id, result in sorted(all_results.items()):
+        params = params_by_id.get(int(run_id))
+        if params is None:
+            continue
+        detail = getattr(result, result_attr).copy()
+        detail = rename_columns(detail, labels)
+        frames.append(_with_context_columns(run_id, params, detail))
+    if not frames:
+        return pd.DataFrame(columns=SWEEP_CONTEXT_COLUMNS)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _combined_benchmark_sheet(
+    all_results: Mapping[int, BacktestResult],
+    params_by_id: Mapping[int, object],
+) -> pd.DataFrame:
+    frames = []
+    for run_id, result in sorted(all_results.items()):
+        params = params_by_id.get(int(run_id))
+        if params is None:
+            continue
+        try:
+            benchmark = benchmark_report(
+                params.buy_start,
+                params.trade_end,
+                float(result.metrics.get("max_capital_return", 0.0)),
+            )
+        except Exception:
+            benchmark = pd.DataFrame()
+        frames.append(_with_context_columns(run_id, params, benchmark))
+    if not frames:
+        return pd.DataFrame(columns=SWEEP_CONTEXT_COLUMNS)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _with_context_columns(run_id: int, params, detail: pd.DataFrame) -> pd.DataFrame:
+    context = _params_context(run_id, params)
+    if detail is None or detail.empty:
+        return pd.DataFrame([context])
+    detail = detail.copy().reset_index(drop=True)
+    for column, value in reversed(list(context.items())):
+        detail.insert(0, column, value)
+    return detail
+
+
+def _params_context(run_id: int, params) -> dict[str, object]:
+    return {
+        "序号": int(run_id),
+        "参数组合": f"#{int(run_id)}",
+        "观察期开始": params.observation_start,
+        "观察期结束": params.observation_end,
+        "买入期开始": params.buy_start,
+        "买入期结束": params.buy_end,
+        "交易截止日": params.trade_end,
+        "x%": params.x_pct,
+        "止盈%": params.take_profit_pct,
+        "止损%": "无" if params.stop_loss_pct is None else params.stop_loss_pct,
+        "成交额阈值(元)": params.liquidity_amount_yuan,
+    }

@@ -1,0 +1,1212 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+import pandas as pd
+
+from .calculations import annualized_return, period_days
+from .models import (
+    BacktestParams,
+    BacktestResult,
+    CostModel,
+    DataBundle,
+    QualityThresholds,
+)
+
+
+LAYER_LABELS = {
+    "price": "纯价格回撤",
+    "liquidity": "价格+流动性",
+    "quality": "价格+流动性+财务质量",
+    "full": "完整止盈止损",
+}
+
+ProgressCallback = Callable[[Dict[str, Any]], None]
+
+
+@dataclass
+class BacktestContext:
+    prices: pd.DataFrame
+    stock_basic: pd.DataFrame
+    all_count: int
+    basic_count: int
+    obs_count: int
+    signals: pd.DataFrame
+    basic_rejections: pd.DataFrame
+    empty_reason: str = ""
+
+
+def run_decomposition(
+    data: DataBundle,
+    params: BacktestParams,
+    thresholds: Optional[QualityThresholds] = None,
+    cost_model: Optional[CostModel] = None,
+    progress: Optional[ProgressCallback] = None,
+) -> Dict[str, BacktestResult]:
+    """Run the four strategy layers used for contribution analysis."""
+    thresholds = thresholds or QualityThresholds()
+    cost_model = cost_model or CostModel()
+    context = _build_backtest_context(data, params, thresholds, progress=progress)
+    results: Dict[str, BacktestResult] = {}
+    for layer in ("price", "liquidity", "quality", "full"):
+        results[layer] = _result_from_context(
+            context=context,
+            params=params,
+            cost_model=cost_model,
+            layer=layer,
+            progress=None,
+        )
+    return results
+
+
+def run_backtest(
+    data: DataBundle,
+    params: BacktestParams,
+    thresholds: Optional[QualityThresholds] = None,
+    cost_model: Optional[CostModel] = None,
+    layer: str = "full",
+    progress: Optional[ProgressCallback] = None,
+) -> BacktestResult:
+    if layer not in LAYER_LABELS:
+        raise ValueError(f"Unknown layer: {layer}")
+    thresholds = thresholds or QualityThresholds()
+    cost_model = cost_model or CostModel()
+
+    context = _build_backtest_context(data, params, thresholds, progress=progress)
+    return _result_from_context(
+        context=context,
+        params=params,
+        cost_model=cost_model,
+        layer=layer,
+        progress=progress,
+    )
+
+
+def _build_backtest_context(
+    data: DataBundle,
+    params: BacktestParams,
+    thresholds: QualityThresholds,
+    progress: Optional[ProgressCallback] = None,
+) -> BacktestContext:
+    total_steps = 9
+    _emit_backtest_progress(progress, "整理行情数据", 0, total_steps)
+    prices = _prepare_price_frame(data.prices, params)
+    _emit_backtest_progress(progress, "准备股票基础信息", 1, total_steps)
+    stock_basic = _prepare_stock_basic(data.stock_basic, prices)
+
+    if prices.empty:
+        return BacktestContext(
+            prices=prices,
+            stock_basic=stock_basic,
+            all_count=0,
+            basic_count=0,
+            obs_count=0,
+            signals=pd.DataFrame(),
+            basic_rejections=pd.DataFrame(),
+            empty_reason="没有价格数据",
+        )
+
+    _emit_backtest_progress(progress, "基础股票池", 2, total_steps)
+    universe, basic_rejections = _build_basic_universe(stock_basic, prices, params)
+    _emit_backtest_progress(progress, "观察期高点", 3, total_steps)
+    obs_high = _build_observation_high(prices, universe, params)
+    _emit_backtest_progress(progress, "股价回撤触发", 4, total_steps)
+    signals = _build_price_signals(prices, obs_high, stock_basic, params)
+
+    _emit_backtest_progress(progress, "流动性筛选", 5, total_steps)
+    signals = _add_liquidity(prices, signals, params)
+    _emit_backtest_progress(progress, "财务质量匹配", 6, total_steps)
+    signals = _add_quality_snapshot(data, signals, stock_basic, thresholds)
+    _emit_backtest_progress(progress, "逐项质量筛选", 7, total_steps)
+    signals = _apply_sequential_filters(signals, params, thresholds)
+    _emit_backtest_progress(progress, "可成交性检查", 8, total_steps)
+    signals = _add_tradability(signals, params)
+
+    return BacktestContext(
+        prices=prices,
+        stock_basic=stock_basic,
+        all_count=_safe_nunique(stock_basic, "ts_code"),
+        basic_count=len(universe),
+        obs_count=len(obs_high),
+        signals=signals,
+        basic_rejections=basic_rejections,
+    )
+
+
+def _result_from_context(
+    context: BacktestContext,
+    params: BacktestParams,
+    cost_model: CostModel,
+    layer: str,
+    progress: Optional[ProgressCallback] = None,
+) -> BacktestResult:
+    if context.empty_reason:
+        return _empty_result(layer, context.empty_reason)
+
+    signals = context.signals
+    logs = _build_logs(signals, layer, context.basic_rejections)
+    final_signals = _select_layer_signals(signals, params, layer)
+    use_stop_rules = layer == "full"
+    trades = _simulate_trades(
+        prices=context.prices,
+        signals=final_signals,
+        params=params,
+        cost_model=cost_model,
+        use_stop_rules=use_stop_rules,
+        progress=progress,
+    )
+    _emit_backtest_progress(progress, "结果汇总", 9, 9)
+    funnel = _build_funnel(
+        all_count=context.all_count,
+        basic_count=context.basic_count,
+        obs_count=context.obs_count,
+        signals=signals,
+        final_count=len(trades),
+    )
+    equity_curve = _build_equity_curve(trades)
+    metrics = _summarize_trades(trades, equity_curve, params)
+    return BacktestResult(
+        layer=layer,
+        layer_label=LAYER_LABELS[layer],
+        trades=trades,
+        signals=signals,
+        funnel=funnel,
+        logs=logs,
+        metrics=metrics,
+        equity_curve=equity_curve,
+    )
+
+
+def _empty_result(layer: str, reason: str) -> BacktestResult:
+    logs = pd.DataFrame([{"stage": "数据", "reason": reason, "count": 0}])
+    return BacktestResult(
+        layer=layer,
+        layer_label=LAYER_LABELS[layer],
+        trades=pd.DataFrame(),
+        signals=pd.DataFrame(),
+        funnel=pd.DataFrame(),
+        logs=logs,
+        metrics=_empty_metrics(),
+        equity_curve=pd.DataFrame(),
+    )
+
+
+def _emit_backtest_progress(
+    progress: Optional[ProgressCallback],
+    phase_label: str,
+    completed: float,
+    total: float,
+    sub_completed: Optional[int] = None,
+    sub_total: Optional[int] = None,
+    item: Optional[str] = None,
+) -> None:
+    if not progress:
+        return
+    payload: Dict[str, Any] = {
+        "phase_label": phase_label,
+        "completed": completed,
+        "total": total,
+        "action": "running" if completed < total else "completed",
+    }
+    if sub_completed is not None and sub_total is not None:
+        payload["sub_completed"] = sub_completed
+        payload["sub_total"] = sub_total
+    if item:
+        payload["item"] = item
+    progress(payload)
+
+
+def _prepare_price_frame(prices: pd.DataFrame, params: BacktestParams) -> pd.DataFrame:
+    if prices is None or prices.empty:
+        return pd.DataFrame()
+    df = prices.copy()
+    df["trade_date"] = df["trade_date"].map(_date_str)
+    df = df.sort_values(["ts_code", "trade_date"]).reset_index(drop=True)
+
+    if "adj_factor" in df.columns and df["adj_factor"].notna().any():
+        anchor = (
+            df[df["trade_date"] <= _date_str(params.trade_end)]
+            .dropna(subset=["adj_factor"])
+            .sort_values(["ts_code", "trade_date"])
+            .groupby("ts_code")
+            .tail(1)[["ts_code", "adj_factor"]]
+            .rename(columns={"adj_factor": "anchor_adj_factor"})
+        )
+        df = df.merge(anchor, on="ts_code", how="left")
+        df["adj_ratio"] = df["adj_factor"] / df["anchor_adj_factor"]
+    else:
+        df["adj_ratio"] = 1.0
+
+    for col in ("open", "high", "low", "close", "pre_close", "up_limit", "down_limit"):
+        if col in df.columns:
+            df[f"{col}_adj"] = df[col] * df["adj_ratio"].fillna(1.0)
+
+    if "amount" in df.columns:
+        if params.amount_unit == "thousand_yuan":
+            df["amount_yuan"] = df["amount"] * 1000.0
+        else:
+            df["amount_yuan"] = df["amount"]
+    elif "amount_yuan" not in df.columns:
+        df["amount_yuan"] = pd.NA
+
+    return df
+
+
+def _prepare_stock_basic(stock_basic: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
+    if stock_basic is not None and not stock_basic.empty:
+        df = stock_basic.copy()
+        if "ts_code" not in df.columns:
+            raise ValueError("stock_basic must contain ts_code")
+        for col in ("name", "industry", "market", "list_status", "list_date"):
+            if col not in df.columns:
+                df[col] = pd.NA
+        df["list_date"] = df["list_date"].map(_date_str_or_none)
+        return df
+
+    codes = sorted(prices["ts_code"].dropna().unique().tolist())
+    return pd.DataFrame(
+        {
+            "ts_code": codes,
+            "name": codes,
+            "industry": "未知",
+            "market": "未知",
+            "list_status": "L",
+            "list_date": "19900101",
+        }
+    )
+
+
+def _build_basic_universe(
+    stock_basic: pd.DataFrame,
+    prices: pd.DataFrame,
+    params: BacktestParams,
+) -> tuple[List[str], pd.DataFrame]:
+    df = stock_basic.copy()
+    df["_basic_reject_stage"] = pd.NA
+    df["_basic_reject_reason"] = pd.NA
+    active = pd.Series(True, index=df.index)
+
+    def reject(mask: pd.Series, reason: str) -> None:
+        nonlocal active
+        failed = active & mask.fillna(False)
+        if failed.any():
+            df.loc[failed, "_basic_reject_stage"] = "基础股票池"
+            df.loc[failed, "_basic_reject_reason"] = reason
+        active = active & ~failed
+
+    available_codes = set(prices["ts_code"].dropna().unique().tolist())
+    reject(~df["ts_code"].isin(available_codes), "本地行情数据缺失")
+
+    if "list_status" in df.columns:
+        reject(~df["list_status"].fillna("L").eq("L"), "不是正常上市状态")
+    if params.exclude_bj:
+        reject(df["ts_code"].str.endswith(".BJ", na=False), "北交所股票已排除")
+    if params.exclude_st and "name" in df.columns:
+        bad_name = df["name"].fillna("").str.contains(r"^\*?ST|退", regex=True)
+        reject(bad_name, "ST、*ST 或退市相关股票")
+
+    buy_start = pd.to_datetime(_date_str(params.buy_start), format="%Y%m%d")
+    list_dates = pd.to_datetime(df["list_date"], format="%Y%m%d", errors="coerce")
+    age_days = (buy_start - list_dates).dt.days
+    reject(age_days.fillna(params.min_listing_days + 1) < params.min_listing_days, f"上市不足 {params.min_listing_days} 天")
+
+    accepted = df[active]
+    rejected = df[~active].copy()
+    if rejected.empty:
+        rejection_log = pd.DataFrame(columns=["ts_code", "name", "stage", "reason"])
+    else:
+        rejection_log = rejected.rename(
+            columns={
+                "_basic_reject_stage": "stage",
+                "_basic_reject_reason": "reason",
+            }
+        )
+        rejection_log = rejection_log[["ts_code", "name", "stage", "reason"]]
+    return sorted(accepted["ts_code"].dropna().unique().tolist()), rejection_log
+
+
+def _build_observation_high(
+    prices: pd.DataFrame,
+    universe: Iterable[str],
+    params: BacktestParams,
+) -> pd.DataFrame:
+    obs = prices[
+        prices["ts_code"].isin(universe)
+        & prices["trade_date"].between(_date_str(params.observation_start), _date_str(params.observation_end))
+    ].copy()
+    if obs.empty:
+        return pd.DataFrame(columns=["ts_code", "observation_high", "observation_high_date"])
+
+    idx = obs.groupby("ts_code")["close_adj"].idxmax()
+    high = obs.loc[idx, ["ts_code", "trade_date", "close_adj"]].rename(
+        columns={"trade_date": "observation_high_date", "close_adj": "observation_high"}
+    )
+    high = high.dropna(subset=["observation_high"])
+    return high.reset_index(drop=True)
+
+
+def _build_price_signals(
+    prices: pd.DataFrame,
+    obs_high: pd.DataFrame,
+    stock_basic: pd.DataFrame,
+    params: BacktestParams,
+) -> pd.DataFrame:
+    if obs_high.empty:
+        return pd.DataFrame()
+    buy = prices[
+        prices["trade_date"].between(_date_str(params.buy_start), _date_str(params.buy_end))
+    ].copy()
+    buy = buy.merge(obs_high, on="ts_code", how="inner")
+    buy["trigger_price"] = buy["observation_high"] * params.x_pct / 100.0
+    buy = buy[buy["low_adj"] <= buy["trigger_price"]]
+    if buy.empty:
+        return pd.DataFrame()
+
+    buy = (
+        buy.sort_values(["ts_code", "trade_date"])
+        .groupby("ts_code")
+        .head(1)
+        .reset_index(drop=True)
+    )
+    buy["signal_date"] = buy["trade_date"]
+    buy["buy_price"] = buy[["open_adj", "trigger_price"]].min(axis=1)
+    keep_cols = [
+        "ts_code",
+        "signal_date",
+        "observation_high",
+        "observation_high_date",
+        "trigger_price",
+        "buy_price",
+        "open_adj",
+        "high_adj",
+        "low_adj",
+        "close_adj",
+        "down_limit_adj",
+        "amount_yuan",
+    ]
+    cols = [col for col in keep_cols if col in buy.columns]
+    result = buy[cols].copy()
+    result = result.merge(
+        stock_basic[["ts_code", "name", "industry", "market"]],
+        on="ts_code",
+        how="left",
+    )
+    return result
+
+
+def _add_liquidity(
+    prices: pd.DataFrame,
+    signals: pd.DataFrame,
+    params: BacktestParams,
+) -> pd.DataFrame:
+    if signals.empty:
+        return signals
+    signal_codes = set(signals["ts_code"].dropna().astype(str).unique().tolist())
+    df = prices[prices["ts_code"].isin(signal_codes)].sort_values(["ts_code", "trade_date"]).copy()
+    min_periods = min(20, max(1, params.liquidity_window))
+    df["avg_amount_yuan"] = (
+        df.groupby("ts_code")["amount_yuan"]
+        .transform(lambda series: series.shift(1).rolling(params.liquidity_window, min_periods=min_periods).mean())
+    )
+    signals = signals.merge(
+        df[["ts_code", "trade_date", "avg_amount_yuan"]],
+        left_on=["ts_code", "signal_date"],
+        right_on=["ts_code", "trade_date"],
+        how="left",
+    ).drop(columns=["trade_date"])
+    if params.liquidity_amount_yuan <= 0:
+        signals["liquidity_pass"] = True
+    else:
+        signals["liquidity_pass"] = signals["avg_amount_yuan"] >= params.liquidity_amount_yuan
+    signals["liquidity_pass"] = signals["liquidity_pass"].fillna(False)
+    return signals
+
+
+def _add_quality_snapshot(
+    data: DataBundle,
+    signals: pd.DataFrame,
+    stock_basic: pd.DataFrame,
+    thresholds: QualityThresholds,
+) -> pd.DataFrame:
+    if signals.empty:
+        return signals
+    result = signals.copy()
+    financial = _latest_records_by_signal(
+        _normalize_financial_frame(data.fina_indicator),
+        result[["ts_code", "signal_date"]],
+        "ann_date",
+        prefix="fin_",
+    )
+    valuation = _latest_records_by_signal(
+        _normalize_daily_basic(data.daily_basic),
+        result[["ts_code", "signal_date"]],
+        "trade_date",
+        prefix="val_",
+    )
+    income = _latest_records_by_signal(
+        _normalize_income_frame(data.income),
+        result[["ts_code", "signal_date"]],
+        "ann_date",
+        prefix="income_",
+    )
+    result = result.merge(financial, on=["ts_code", "signal_date"], how="left")
+    result = result.merge(valuation, on=["ts_code", "signal_date"], how="left")
+    result = result.merge(income, on=["ts_code", "signal_date"], how="left")
+
+    result["is_financial_sector"] = result["industry"].fillna("").str.contains(
+        "银行|证券|保险|金融|多元金融", regex=True
+    )
+    result = _compute_quality_score(result)
+    return result
+
+
+def _normalize_financial_frame(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["ts_code", "ann_date"])
+    out = df.copy()
+    out["ann_date"] = out["ann_date"].map(_date_str)
+    aliases = {
+        "roe": ("roe", "q_roe", "roe_dt"),
+        "revenue_yoy": ("revenue_yoy", "tr_yoy", "or_yoy"),
+        "profit_yoy": ("profit_yoy", "netprofit_yoy", "dt_netprofit_yoy"),
+        "ocf_to_profit": ("ocf_to_profit",),
+        "debt_to_assets": ("debt_to_assets",),
+        "grossprofit_margin": ("grossprofit_margin", "grossprofit_margin_q"),
+        "netprofit_margin": ("netprofit_margin",),
+    }
+    for target, names in aliases.items():
+        if target not in out.columns:
+            out[target] = _first_existing(out, names)
+    return out
+
+
+def _normalize_income_frame(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["ts_code", "ann_date", "n_income_attr_p"])
+    out = df.copy()
+    if "ann_date" not in out.columns and "f_ann_date" in out.columns:
+        out["ann_date"] = out["f_ann_date"]
+    if "ann_date" not in out.columns:
+        out["ann_date"] = pd.NA
+    if "n_income_attr_p" not in out.columns:
+        out["n_income_attr_p"] = pd.NA
+    out["ann_date"] = out["ann_date"].map(_date_str_or_none)
+    return out
+
+
+def _normalize_daily_basic(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["ts_code", "trade_date"])
+    out = df.copy()
+    out["trade_date"] = out["trade_date"].map(_date_str)
+    for col in ("pe_ttm", "pb", "total_mv", "circ_mv", "turnover_rate"):
+        if col not in out.columns:
+            out[col] = pd.NA
+    return out
+
+
+def _first_existing(df: pd.DataFrame, names: Tuple[str, ...]) -> pd.Series:
+    values = None
+    for name in names:
+        if name in df.columns:
+            values = df[name] if values is None else values.combine_first(df[name])
+    if values is None:
+        return pd.Series(pd.NA, index=df.index, dtype="object")
+    return values
+
+
+def _latest_records_by_signal(
+    source: pd.DataFrame,
+    signal_dates: pd.DataFrame,
+    date_col: str,
+    prefix: str,
+) -> pd.DataFrame:
+    base_cols = ["ts_code", "signal_date"]
+    base = signal_dates[base_cols].drop_duplicates().copy()
+    if base.empty:
+        return base
+    if source is None or source.empty or date_col not in source.columns:
+        return signal_dates[base_cols].drop_duplicates().copy()
+
+    source = source.copy()
+    source[date_col] = source[date_col].map(_date_str)
+    source = source[source["ts_code"].isin(base["ts_code"].dropna().unique())].copy()
+    source["_source_dt"] = pd.to_datetime(source[date_col], format="%Y%m%d", errors="coerce")
+    source = source[source["_source_dt"].notna()].sort_values(["ts_code", "_source_dt"])
+
+    base["signal_date"] = base["signal_date"].map(_date_str)
+    base["_signal_dt"] = pd.to_datetime(base["signal_date"], format="%Y%m%d", errors="coerce")
+    base["_order"] = range(len(base))
+
+    source_groups = {
+        code: frame.drop(columns=["ts_code"]).sort_values("_source_dt")
+        for code, frame in source.groupby("ts_code", sort=False)
+    }
+    merged_frames = []
+    source_cols = [col for col in source.columns if col not in ("ts_code", "_source_dt")]
+    empty_values = {col: pd.NA for col in source_cols}
+    for code, left in base.groupby("ts_code", sort=False):
+        left = left.sort_values("_signal_dt").copy()
+        right = source_groups.get(code)
+        if right is None or right.empty:
+            for col, value in empty_values.items():
+                left[col] = value
+            merged_frames.append(left)
+            continue
+        merged = pd.merge_asof(
+            left,
+            right,
+            left_on="_signal_dt",
+            right_on="_source_dt",
+            direction="backward",
+        )
+        merged_frames.append(merged)
+
+    merged = pd.concat(merged_frames, ignore_index=True).sort_values("_order")
+    prefixed_cols = {
+        col: f"{prefix}{col}"
+        for col in source_cols
+        if col not in base_cols and col in merged.columns
+    }
+    result = merged[base_cols + list(prefixed_cols.keys())].rename(columns=prefixed_cols)
+    return result.reset_index(drop=True)
+
+
+def _apply_sequential_filters(
+    signals: pd.DataFrame,
+    params: BacktestParams,
+    thresholds: QualityThresholds,
+) -> pd.DataFrame:
+    if signals.empty:
+        return signals
+    out = signals.copy()
+    out["first_failure_stage"] = pd.NA
+    out["first_failure_reason"] = pd.NA
+    out["filter_pass"] = True
+
+    active = pd.Series(True, index=out.index)
+
+    def reject(mask: pd.Series, stage: str, reason: str) -> None:
+        nonlocal active
+        failed = active & mask.fillna(False)
+        if failed.any():
+            out.loc[failed, "first_failure_stage"] = stage
+            out.loc[failed, "first_failure_reason"] = reason
+        active = active & ~failed
+        out[f"stage_{_stage_key(stage)}_pass"] = active
+
+    if params.use_liquidity_filter:
+        reject(~out["liquidity_pass"].fillna(False), "流动性", "近60日平均成交额低于阈值")
+    else:
+        out["stage_liquidity_pass"] = active
+
+    roe = _numeric_col(out, "fin_roe")
+    revenue_yoy = _numeric_col(out, "fin_revenue_yoy")
+    profit_yoy = _numeric_col(out, "fin_profit_yoy")
+    debt = _numeric_col(out, "fin_debt_to_assets")
+    ocf = _numeric_col(out, "fin_ocf_to_profit")
+
+    has_financial = roe.notna() | revenue_yoy.notna() | profit_yoy.notna()
+    if params.use_quality_filter and thresholds.require_financial_snapshot:
+        reject(~has_financial, "财务数据", "缺少信号日前已公告财务数据")
+    else:
+        out["stage_financial_pass"] = active
+
+    if params.use_quality_filter:
+        if thresholds.use_min_roe:
+            reject(roe.notna() & (roe < thresholds.min_roe), "ROE", "ROE 低于阈值")
+        else:
+            out["stage_roe_pass"] = active
+        if thresholds.use_min_revenue_yoy:
+            reject(
+                revenue_yoy.notna() & (revenue_yoy < thresholds.min_revenue_yoy),
+                "营收同比",
+                "营收同比低于阈值",
+            )
+        else:
+            out["stage_revenue_pass"] = active
+        if thresholds.use_min_profit_yoy:
+            reject(
+                profit_yoy.notna() & (profit_yoy < thresholds.min_profit_yoy),
+                "利润同比",
+                "利润同比低于阈值",
+            )
+        else:
+            out["stage_profit_pass"] = active
+        if thresholds.use_min_ocf_to_profit:
+            reject(
+                ocf.notna() & (ocf < thresholds.min_ocf_to_profit),
+                "现金流质量",
+                "现金流/利润低于阈值",
+            )
+        else:
+            out["stage_ocf_pass"] = active
+        if thresholds.use_max_debt_to_assets:
+            non_financial = ~out["is_financial_sector"].fillna(False)
+            reject(
+                non_financial & debt.notna() & (debt > thresholds.max_debt_to_assets),
+                "资产负债率",
+                "资产负债率高于阈值",
+            )
+        else:
+            out["stage_debt_pass"] = active
+        if thresholds.exclude_loss_companies:
+            loss_mask = _loss_company_mask(out)
+            reject(loss_mask, "亏损公司", "归母净利润或 EPS 为负")
+        else:
+            out["stage_loss_pass"] = active
+    else:
+        for stage in ("ROE", "营收同比", "利润同比", "现金流质量", "资产负债率", "亏损公司"):
+            out[f"stage_{_stage_key(stage)}_pass"] = active
+
+    out["quality_pass"] = active.fillna(False)
+    out["filter_pass"] = active.fillna(False)
+    return out
+
+
+def _stage_key(stage: str) -> str:
+    return {
+        "流动性": "liquidity",
+        "财务数据": "financial",
+        "ROE": "roe",
+        "营收同比": "revenue",
+        "利润同比": "profit",
+        "现金流质量": "ocf",
+        "资产负债率": "debt",
+        "亏损公司": "loss",
+        "成交": "tradable",
+    }.get(stage, stage)
+
+
+def _loss_company_mask(out: pd.DataFrame) -> pd.Series:
+    parent_profit = _numeric_col(out, "income_n_income_attr_p")
+    eps = _numeric_col(out, "fin_eps")
+    dt_eps = _numeric_col(out, "fin_dt_eps")
+    eps = eps.combine_first(dt_eps)
+    out["loss_filter_source"] = "数据缺失"
+    out.loc[parent_profit.notna(), "loss_filter_source"] = "归母净利润"
+    out.loc[parent_profit.isna() & eps.notna(), "loss_filter_source"] = "EPS兜底"
+    out["loss_filter_value"] = parent_profit.combine_first(eps)
+    return (parent_profit.notna() & (parent_profit <= 0)) | (
+        parent_profit.isna() & eps.notna() & (eps <= 0)
+    )
+
+
+def _compute_quality_pass(df: pd.DataFrame, thresholds: QualityThresholds) -> pd.DataFrame:
+    out = df.copy()
+    roe = _numeric_col(out, "fin_roe")
+    revenue_yoy = _numeric_col(out, "fin_revenue_yoy")
+    profit_yoy = _numeric_col(out, "fin_profit_yoy")
+    debt = _numeric_col(out, "fin_debt_to_assets")
+    ocf = _numeric_col(out, "fin_ocf_to_profit")
+
+    has_financial = roe.notna() | revenue_yoy.notna() | profit_yoy.notna()
+    quality_pass = has_financial | (not thresholds.require_financial_snapshot)
+    if thresholds.use_min_roe:
+        quality_pass &= roe.isna() | (roe >= thresholds.min_roe)
+    if thresholds.use_min_revenue_yoy:
+        quality_pass &= revenue_yoy.isna() | (revenue_yoy >= thresholds.min_revenue_yoy)
+    if thresholds.use_min_profit_yoy:
+        quality_pass &= profit_yoy.isna() | (profit_yoy >= thresholds.min_profit_yoy)
+    if thresholds.use_min_ocf_to_profit:
+        quality_pass &= ocf.isna() | (ocf >= thresholds.min_ocf_to_profit)
+    if thresholds.use_max_debt_to_assets:
+        non_financial = ~out["is_financial_sector"].fillna(False)
+        quality_pass &= (~non_financial) | debt.isna() | (debt <= thresholds.max_debt_to_assets)
+    if thresholds.exclude_loss_companies:
+        quality_pass &= ~_loss_company_mask(out)
+
+    out["quality_pass"] = quality_pass.fillna(False)
+    return out
+
+
+def _compute_quality_score(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    profitability_raw = _mean_numeric(
+        out,
+        ["fin_roe", "fin_grossprofit_margin", "fin_netprofit_margin"],
+    )
+    growth_raw = _mean_numeric(out, ["fin_revenue_yoy", "fin_profit_yoy"])
+    out["profitability_score"] = _percent_rank(profitability_raw)
+    out["growth_score"] = _percent_rank(growth_raw)
+
+    pe = _numeric_col(out, "val_pe_ttm")
+    pb = _numeric_col(out, "val_pb")
+    out["pe_industry_pct"] = pe.groupby(out["industry"].fillna("未知")).rank(pct=True, ascending=True)
+    out["pb_industry_pct"] = pb.groupby(out["industry"].fillna("未知")).rank(pct=True, ascending=True)
+    valuation_pct = _mean_series([out["pe_industry_pct"], out["pb_industry_pct"]])
+    out["valuation_score"] = ((1 - valuation_pct).clip(lower=0, upper=1) * 100).fillna(50)
+
+    out["quality_score"] = (
+        out["profitability_score"].fillna(50) * 0.40
+        + out["growth_score"].fillna(50) * 0.30
+        + out["valuation_score"].fillna(50) * 0.30
+    )
+    return out
+
+
+def _mean_numeric(df: pd.DataFrame, cols: List[str]) -> pd.Series:
+    existing = [pd.to_numeric(df[col], errors="coerce") for col in cols if col in df.columns]
+    if not existing:
+        return pd.Series(float("nan"), index=df.index, dtype="float64")
+    return pd.concat(existing, axis=1).mean(axis=1, skipna=True)
+
+
+def _numeric_col(df: pd.DataFrame, col: str) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(float("nan"), index=df.index, dtype="float64")
+    return pd.to_numeric(df[col], errors="coerce")
+
+
+def _mean_series(series_list: List[pd.Series]) -> pd.Series:
+    existing = [series for series in series_list if series is not None]
+    if not existing:
+        return pd.Series(dtype="float64")
+    return pd.concat(existing, axis=1).mean(axis=1, skipna=True)
+
+
+def _percent_rank(series: pd.Series) -> pd.Series:
+    numeric = pd.to_numeric(series, errors="coerce")
+    if numeric.notna().sum() == 0:
+        return pd.Series(50.0, index=series.index)
+    return numeric.rank(pct=True, ascending=True) * 100.0
+
+
+def _add_tradability(signals: pd.DataFrame, params: BacktestParams) -> pd.DataFrame:
+    if signals.empty:
+        return signals
+    out = signals.copy()
+    if "down_limit_adj" in out.columns:
+        down_limit = pd.to_numeric(out["down_limit_adj"], errors="coerce")
+        out["limit_blocked"] = (
+            down_limit.notna()
+            & (out["trigger_price"] <= down_limit * (1 + params.limit_tolerance_pct))
+        )
+    else:
+        out["limit_blocked"] = False
+    out["tradable_pass"] = ~out["limit_blocked"].fillna(False)
+    active = out["quality_pass"].fillna(False) if "quality_pass" in out.columns else pd.Series(True, index=out.index)
+    out["stage_tradable_pass"] = active & out["tradable_pass"]
+    failed = active & ~out["tradable_pass"] & out["first_failure_stage"].isna()
+    if failed.any():
+        out.loc[failed, "first_failure_stage"] = "成交"
+        out.loc[failed, "first_failure_reason"] = "跌停或接近跌停，视为不可成交"
+    return out
+
+
+def _select_layer_signals(
+    signals: pd.DataFrame,
+    params: BacktestParams,
+    layer: str,
+) -> pd.DataFrame:
+    if signals.empty:
+        return signals
+    selected = signals[signals["tradable_pass"]].copy()
+    if layer in ("liquidity", "quality", "full") and params.use_liquidity_filter:
+        selected = selected[selected["liquidity_pass"]]
+    if layer in ("quality", "full") and params.use_quality_filter:
+        selected = selected[selected["quality_pass"]]
+    return selected.sort_values(["signal_date", "quality_score"], ascending=[True, False])
+
+
+def _simulate_trades(
+    prices: pd.DataFrame,
+    signals: pd.DataFrame,
+    params: BacktestParams,
+    cost_model: CostModel,
+    use_stop_rules: bool,
+    progress: Optional[ProgressCallback] = None,
+) -> pd.DataFrame:
+    if signals.empty:
+        return pd.DataFrame()
+    rows = []
+    signal_codes = set(signals["ts_code"].dropna().astype(str).unique().tolist())
+    price_groups = {
+        code: frame for code, frame in prices[prices["ts_code"].isin(signal_codes)].groupby("ts_code")
+    }
+    trade_end = _date_str(params.trade_end)
+    total = len(signals)
+    for index, (_, signal) in enumerate(signals.iterrows(), start=1):
+        if index == 1 or index == total or index % 25 == 0:
+            _emit_backtest_progress(
+                progress,
+                "交易模拟",
+                8,
+                9,
+                sub_completed=index,
+                sub_total=total,
+                item=str(signal.get("ts_code", "")),
+            )
+        code = signal["ts_code"]
+        signal_date = _date_str(signal["signal_date"])
+        buy_price = float(signal["buy_price"])
+        holding = price_groups.get(code, pd.DataFrame())
+        holding = holding[
+            (holding["trade_date"] > signal_date) & (holding["trade_date"] <= trade_end)
+        ].sort_values("trade_date")
+        if holding.empty:
+            fallback = price_groups.get(code, pd.DataFrame())
+            fallback = fallback[fallback["trade_date"] <= trade_end].sort_values("trade_date")
+            if fallback.empty:
+                continue
+            exit_row = fallback.tail(1).iloc[0]
+            exit_price = float(exit_row["close_adj"])
+            exit_date = _date_str(exit_row["trade_date"])
+            exit_reason = "缺少T+1数据盯市"
+            is_open = True
+        else:
+            exit_date, exit_price, exit_reason, is_open = _find_exit(
+                holding,
+                buy_price,
+                params,
+                use_stop_rules,
+            )
+        rows.append(
+            _trade_row(
+                signal=signal,
+                buy_price=buy_price,
+                exit_date=exit_date,
+                exit_price=exit_price,
+                exit_reason=exit_reason,
+                is_open=is_open,
+                cost_model=cost_model,
+            )
+        )
+    return pd.DataFrame(rows)
+
+
+def _find_exit(
+    holding: pd.DataFrame,
+    buy_price: float,
+    params: BacktestParams,
+    use_stop_rules: bool,
+) -> Tuple[str, float, str, bool]:
+    take_price = buy_price * (1 + params.take_profit_pct / 100.0)
+    stop_price = (
+        None
+        if params.stop_loss_pct is None
+        else buy_price * (1 - params.stop_loss_pct / 100.0)
+    )
+    if use_stop_rules:
+        for _, row in holding.iterrows():
+            open_price = float(row["open_adj"])
+            high_price = float(row["high_adj"])
+            low_price = float(row["low_adj"])
+            if stop_price is not None and low_price <= stop_price:
+                price = min(open_price, stop_price) if open_price <= stop_price else stop_price
+                return _date_str(row["trade_date"]), float(price), "止损", False
+            if high_price >= take_price:
+                price = max(open_price, take_price) if open_price >= take_price else take_price
+                return _date_str(row["trade_date"]), float(price), "止盈", False
+
+    last = holding.tail(1).iloc[0]
+    return _date_str(last["trade_date"]), float(last["close_adj"]), "未平仓盯市", True
+
+
+def _trade_row(
+    signal: pd.Series,
+    buy_price: float,
+    exit_date: str,
+    exit_price: float,
+    exit_reason: str,
+    is_open: bool,
+    cost_model: CostModel,
+) -> Dict[str, object]:
+    shares = _lot_size(str(signal["ts_code"]))
+    entry_price = cost_model.adjusted_buy_price(buy_price)
+    exit_exec_price = exit_price if is_open else cost_model.adjusted_sell_price(exit_price)
+    buy_value = entry_price * shares
+    sell_value = exit_exec_price * shares
+    buy_fee = cost_model.buy_fee(buy_value)
+    sell_fee = 0.0 if is_open else cost_model.sell_fee(sell_value)
+    gross_pnl = (exit_price - buy_price) * shares
+    net_pnl = sell_value - buy_value - buy_fee - sell_fee
+    holding_days = (
+        pd.to_datetime(exit_date, format="%Y%m%d")
+        - pd.to_datetime(_date_str(signal["signal_date"]), format="%Y%m%d")
+    ).days
+    return {
+        "ts_code": signal["ts_code"],
+        "name": signal.get("name"),
+        "industry": signal.get("industry"),
+        "signal_date": _date_str(signal["signal_date"]),
+        "buy_date": _date_str(signal["signal_date"]),
+        "exit_date": exit_date,
+        "observation_high_date": signal.get("observation_high_date"),
+        "observation_high": signal.get("observation_high"),
+        "trigger_price": signal.get("trigger_price"),
+        "buy_price": buy_price,
+        "exit_price": exit_price,
+        "shares": shares,
+        "buy_value": buy_value,
+        "sell_value": sell_value,
+        "buy_fee": buy_fee,
+        "sell_fee": sell_fee,
+        "gross_pnl": gross_pnl,
+        "net_pnl": net_pnl,
+        "gross_return": (exit_price / buy_price) - 1,
+        "net_return": net_pnl / buy_value if buy_value else 0.0,
+        "exit_reason": exit_reason,
+        "is_open": is_open,
+        "holding_days": holding_days,
+        "avg_amount_yuan": signal.get("avg_amount_yuan"),
+        "quality_score": signal.get("quality_score"),
+        "profitability_score": signal.get("profitability_score"),
+        "growth_score": signal.get("growth_score"),
+        "valuation_score": signal.get("valuation_score"),
+        "roe": signal.get("fin_roe"),
+        "revenue_yoy": signal.get("fin_revenue_yoy"),
+        "profit_yoy": signal.get("fin_profit_yoy"),
+        "pe_ttm": signal.get("val_pe_ttm"),
+        "pb": signal.get("val_pb"),
+        "loss_filter_source": signal.get("loss_filter_source"),
+        "loss_filter_value": signal.get("loss_filter_value"),
+    }
+
+
+def _build_funnel(
+    all_count: int,
+    basic_count: int,
+    obs_count: int,
+    signals: pd.DataFrame,
+    final_count: int,
+) -> pd.DataFrame:
+    if signals.empty:
+        price_count = 0
+        rows = [
+            _funnel_row("全部股票", all_count, all_count),
+            _funnel_row("基础股票池", basic_count, all_count),
+            _funnel_row("观察期有效高点", obs_count, basic_count),
+            _funnel_row("触发价格回撤", price_count, obs_count),
+            _funnel_row("通过流动性", 0, price_count),
+            _funnel_row("有已公告财务数据", 0, 0),
+            _funnel_row("通过 ROE", 0, 0),
+            _funnel_row("通过营收同比", 0, 0),
+            _funnel_row("通过利润同比", 0, 0),
+            _funnel_row("通过现金流质量", 0, 0),
+            _funnel_row("通过资产负债率", 0, 0),
+            _funnel_row("剔除亏损公司后", 0, 0),
+            _funnel_row("可成交", 0, 0),
+            _funnel_row("实际买入", final_count, 0),
+        ]
+    else:
+        price_count = len(signals)
+        rows = [
+            _funnel_row("全部股票", all_count, all_count),
+            _funnel_row("基础股票池", basic_count, all_count),
+            _funnel_row("观察期有效高点", obs_count, basic_count),
+            _funnel_row("触发价格回撤", price_count, obs_count),
+        ]
+        previous = price_count
+        for label, column in [
+            ("通过流动性", "stage_liquidity_pass"),
+            ("有已公告财务数据", "stage_financial_pass"),
+            ("通过 ROE", "stage_roe_pass"),
+            ("通过营收同比", "stage_revenue_pass"),
+            ("通过利润同比", "stage_profit_pass"),
+            ("通过现金流质量", "stage_ocf_pass"),
+            ("通过资产负债率", "stage_debt_pass"),
+            ("剔除亏损公司后", "stage_loss_pass"),
+            ("可成交", "stage_tradable_pass"),
+        ]:
+            count = _safe_bool_sum(signals, column, previous)
+            rows.append(_funnel_row(label, count, previous))
+            previous = count
+        rows.append(_funnel_row("实际买入", final_count, previous))
+    return pd.DataFrame(rows)
+
+
+def _funnel_row(stage: str, count: int, previous_count: int) -> Dict[str, object]:
+    eliminated = max(0, int(previous_count) - int(count))
+    ratio = (int(count) / int(previous_count)) if previous_count else 0.0
+    return {
+        "stage": stage,
+        "count": int(count),
+        "淘汰数": eliminated,
+        "阶段通过率": ratio,
+    }
+
+
+def _safe_bool_sum(df: pd.DataFrame, column: str, default: int = 0) -> int:
+    if column not in df.columns:
+        return int(default)
+    return int(df[column].fillna(False).sum())
+
+
+def _build_logs(
+    signals: pd.DataFrame,
+    layer: str,
+    basic_rejections: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    basic_logs = (
+        basic_rejections.copy()
+        if basic_rejections is not None and not basic_rejections.empty
+        else pd.DataFrame(columns=["ts_code", "name", "stage", "reason"])
+    )
+    if signals.empty:
+        return basic_logs
+    allowed = _log_stages_for_layer(layer)
+    rows = [
+        _log_row(row, row["first_failure_stage"], row["first_failure_reason"])
+        for _, row in signals.iterrows()
+        if pd.notna(row.get("first_failure_stage"))
+        and row.get("first_failure_stage") in allowed
+    ]
+    signal_logs = pd.DataFrame(rows, columns=["ts_code", "name", "stage", "reason"])
+    return pd.concat([basic_logs, signal_logs], ignore_index=True)
+
+
+def _log_stages_for_layer(layer: str) -> set[str]:
+    if layer == "price":
+        return {"成交"}
+    if layer == "liquidity":
+        return {"流动性", "成交"}
+    return {
+        "基础股票池",
+        "流动性",
+        "财务数据",
+        "ROE",
+        "营收同比",
+        "利润同比",
+        "现金流质量",
+        "资产负债率",
+        "亏损公司",
+        "成交",
+    }
+
+
+def _log_row(row: pd.Series, stage: str, reason: str) -> Dict[str, object]:
+    return {
+        "ts_code": row.get("ts_code"),
+        "name": row.get("name"),
+        "stage": stage,
+        "reason": reason,
+    }
+
+
+def _build_equity_curve(trades: pd.DataFrame) -> pd.DataFrame:
+    if trades is None or trades.empty:
+        return pd.DataFrame(columns=["date", "cumulative_pnl", "return_on_max_capital"])
+    pnl_by_date = trades.groupby("exit_date", as_index=False)["net_pnl"].sum().sort_values("exit_date")
+    pnl_by_date["cumulative_pnl"] = pnl_by_date["net_pnl"].cumsum()
+    max_capital = _max_capital_used(trades)
+    denominator = max(max_capital, 1.0)
+    pnl_by_date["return_on_max_capital"] = pnl_by_date["cumulative_pnl"] / denominator
+    return pnl_by_date.rename(columns={"exit_date": "date"})
+
+
+def _summarize_trades(
+    trades: pd.DataFrame,
+    equity_curve: pd.DataFrame,
+    params: BacktestParams,
+) -> Dict[str, float]:
+    metrics = _empty_metrics()
+    if trades is None or trades.empty:
+        return metrics
+    buy_cost = float((trades["buy_value"] + trades["buy_fee"]).sum())
+    total_fee = float((trades["buy_fee"].fillna(0) + trades["sell_fee"].fillna(0)).sum())
+    total_pnl = float(trades["net_pnl"].sum())
+    max_capital_used = _max_capital_used(trades)
+    max_capital_return = total_pnl / max_capital_used if max_capital_used else 0.0
+    winners = trades[trades["net_pnl"] > 0]
+    losers = trades[trades["net_pnl"] < 0]
+    metrics.update(
+        {
+            "trade_count": float(len(trades)),
+            "open_count": float(trades["is_open"].sum()),
+            "total_buy_cost": buy_cost,
+            "total_pnl": total_pnl,
+            "total_fee": total_fee,
+            "capital_weighted_return": total_pnl / buy_cost if buy_cost else 0.0,
+            "max_capital_return": max_capital_return,
+            "annualized_return": annualized_return(
+                max_capital_return, params.buy_start, params.trade_end
+            ),
+            "return_period_days": float(period_days(params.buy_start, params.trade_end)),
+            "equal_weight_return": float(trades["net_return"].mean()),
+            "win_rate": float((trades["net_pnl"] > 0).mean()),
+            "profit_loss_ratio": _profit_loss_ratio(winners, losers),
+            "avg_holding_days": float(trades["holding_days"].mean()),
+            "max_capital_used": max_capital_used,
+            "max_drawdown": _max_drawdown(equity_curve),
+        }
+    )
+    return metrics
+
+
+def _empty_metrics() -> Dict[str, float]:
+    return {
+        "trade_count": 0.0,
+        "open_count": 0.0,
+        "total_buy_cost": 0.0,
+        "total_pnl": 0.0,
+        "total_fee": 0.0,
+        "capital_weighted_return": 0.0,
+        "max_capital_return": 0.0,
+        "annualized_return": 0.0,
+        "return_period_days": 0.0,
+        "equal_weight_return": 0.0,
+        "win_rate": 0.0,
+        "profit_loss_ratio": 0.0,
+        "avg_holding_days": 0.0,
+        "max_capital_used": 0.0,
+        "max_drawdown": 0.0,
+    }
+
+
+def _profit_loss_ratio(winners: pd.DataFrame, losers: pd.DataFrame) -> float:
+    if winners.empty or losers.empty:
+        return 0.0
+    return float(winners["net_pnl"].mean() / abs(losers["net_pnl"].mean()))
+
+
+def _max_capital_used(trades: pd.DataFrame) -> float:
+    if trades is None or trades.empty:
+        return 0.0
+    dates = sorted(set(trades["buy_date"].tolist()) | set(trades["exit_date"].tolist()))
+    max_capital = 0.0
+    for date in dates:
+        open_positions = trades[(trades["buy_date"] <= date) & (trades["exit_date"] >= date)]
+        capital = float((open_positions["buy_value"] + open_positions["buy_fee"]).sum())
+        max_capital = max(max_capital, capital)
+    return max_capital
+
+
+def _max_drawdown(equity_curve: pd.DataFrame) -> float:
+    if equity_curve is None or equity_curve.empty:
+        return 0.0
+    series = equity_curve["return_on_max_capital"].fillna(0)
+    running_max = series.cummax()
+    drawdown = series - running_max
+    return float(drawdown.min())
+
+
+def _lot_size(ts_code: str) -> int:
+    symbol = ts_code.split(".")[0]
+    if symbol.startswith(("688", "689")):
+        return 200
+    return 100
+
+
+def _safe_nunique(df: pd.DataFrame, col: str) -> int:
+    if df is None or df.empty or col not in df.columns:
+        return 0
+    return int(df[col].nunique())
+
+
+def _date_str(value: object) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    if isinstance(value, str):
+        return value.replace("-", "")[:8]
+    if isinstance(value, datetime):
+        return value.strftime("%Y%m%d")
+    return pd.to_datetime(value).strftime("%Y%m%d")
+
+
+def _date_str_or_none(value: object) -> Optional[str]:
+    if value is None or pd.isna(value) or value == "":
+        return None
+    return _date_str(value)

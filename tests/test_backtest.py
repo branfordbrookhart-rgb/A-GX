@@ -1,0 +1,599 @@
+import unittest
+
+import pandas as pd
+
+from strategy_tool import BacktestParams, CostModel, QualityThresholds, run_backtest, run_decomposition
+from strategy_tool.models import DataBundle
+
+
+class BacktestRulesTest(unittest.TestCase):
+    def test_sample_full_strategy_runs(self):
+        bundle = _sample_bundle()
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230331",
+            buy_start="20230403",
+            buy_end="20230531",
+            trade_end="20230630",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=None,
+        )
+        result = run_backtest(bundle, params)
+        self.assertGreaterEqual(result.metrics["trade_count"], 1)
+        self.assertIn("实际买入", result.funnel["stage"].tolist())
+        self.assertFalse(result.trades.empty)
+
+    def test_stop_loss_blank_keeps_position_open_until_trade_end(self):
+        bundle = _single_stock_path([10, 20, 14, 13, 12, 11])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+        )
+        result = run_backtest(bundle, params)
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "未平仓盯市")
+        self.assertTrue(bool(result.trades.iloc[0]["is_open"]))
+
+    def test_stop_loss_sells_after_t_plus_one(self):
+        bundle = _single_stock_path([10, 20, 14, 12, 11, 10])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+        result = run_backtest(bundle, params)
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止损")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230105")
+
+    def test_take_profit_sells_after_t_plus_one(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+        result = run_backtest(bundle, params)
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止盈")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230105")
+
+    def test_financial_future_data_is_not_used(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.fina_indicator = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "ann_date": "20230110",
+                    "end_date": "20221231",
+                    "roe": 20,
+                    "revenue_yoy": 30,
+                    "profit_yoy": 30,
+                    "debt_to_assets": 20,
+                    "ocf_to_profit": 1,
+                }
+            ]
+        )
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+        result = run_backtest(bundle, params)
+        self.assertTrue(result.trades.empty)
+        self.assertIn("财务数据", result.logs["stage"].tolist())
+
+    def test_sequential_quality_filter_logs_first_failure_only(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.fina_indicator = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "ann_date": "20230103",
+                    "end_date": "20221231",
+                    "roe": 1,
+                    "revenue_yoy": -80,
+                    "profit_yoy": -90,
+                    "debt_to_assets": 95,
+                    "ocf_to_profit": -2,
+                }
+            ]
+        )
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertTrue(result.trades.empty)
+        self.assertEqual(len(result.logs), 1)
+        self.assertEqual(result.logs.iloc[0]["stage"], "ROE")
+
+    def test_disabled_roe_filter_does_not_reject_low_roe(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.fina_indicator.loc[0, "roe"] = 1
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        enabled_result = run_backtest(bundle, params)
+        disabled_result = run_backtest(
+            bundle,
+            params,
+            thresholds=QualityThresholds(use_min_roe=False),
+        )
+
+        self.assertTrue(enabled_result.trades.empty)
+        self.assertEqual(enabled_result.logs.iloc[0]["stage"], "ROE")
+        self.assertFalse(disabled_result.trades.empty)
+        self.assertNotIn("ROE", disabled_result.logs["stage"].tolist())
+
+    def test_disabled_financial_snapshot_requirement_allows_missing_financials(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.fina_indicator = pd.DataFrame()
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(
+            bundle,
+            params,
+            thresholds=QualityThresholds(require_financial_snapshot=False),
+        )
+
+        self.assertFalse(result.trades.empty)
+        self.assertNotIn("财务数据", result.logs["stage"].tolist())
+
+    def test_loss_company_filter_uses_parent_net_profit_first(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.income = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "ann_date": "20230103",
+                    "end_date": "20221231",
+                    "n_income_attr_p": -100.0,
+                }
+            ]
+        )
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertTrue(result.trades.empty)
+        self.assertEqual(result.logs.iloc[0]["stage"], "亏损公司")
+        self.assertEqual(result.signals.iloc[0]["loss_filter_source"], "归母净利润")
+
+    def test_loss_company_filter_falls_back_to_eps(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.fina_indicator["eps"] = -0.1
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertTrue(result.trades.empty)
+        self.assertEqual(result.logs.iloc[0]["stage"], "亏损公司")
+        self.assertEqual(result.signals.iloc[0]["loss_filter_source"], "EPS兜底")
+
+    def test_disabled_loss_company_filter_allows_negative_profit(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.income = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "ann_date": "20230103",
+                    "end_date": "20221231",
+                    "n_income_attr_p": -100.0,
+                }
+            ]
+        )
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(
+            bundle,
+            params,
+            thresholds=QualityThresholds(exclude_loss_companies=False),
+        )
+
+        self.assertFalse(result.trades.empty)
+        self.assertNotIn("亏损公司", result.logs["stage"].tolist())
+
+    def test_backtest_progress_reports_stages(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+        events = []
+
+        run_backtest(bundle, params, progress=events.append)
+
+        labels = [event["phase_label"] for event in events]
+        self.assertIn("股价回撤触发", labels)
+        self.assertIn("交易模拟", labels)
+        self.assertIn("结果汇总", labels)
+
+    def test_basic_universe_rejections_are_logged(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.stock_basic = pd.concat(
+            [
+                bundle.stock_basic,
+                pd.DataFrame(
+                    [
+                        {
+                            "ts_code": "000002.SZ",
+                            "name": "无行情股份",
+                            "industry": "软件服务",
+                            "market": "主板",
+                            "list_date": "20000101",
+                            "list_status": "L",
+                        },
+                        {
+                            "ts_code": "000003.BJ",
+                            "name": "北交股份",
+                            "industry": "软件服务",
+                            "market": "北交所",
+                            "list_date": "20000101",
+                            "list_status": "L",
+                        },
+                        {
+                            "ts_code": "000004.SZ",
+                            "name": "*ST样本",
+                            "industry": "软件服务",
+                            "market": "主板",
+                            "list_date": "20000101",
+                            "list_status": "L",
+                        },
+                        {
+                            "ts_code": "000005.SZ",
+                            "name": "新股样本",
+                            "industry": "软件服务",
+                            "market": "主板",
+                            "list_date": "20230101",
+                            "list_status": "L",
+                        },
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+        extra_prices = []
+        for code in ["000003.BJ", "000004.SZ", "000005.SZ"]:
+            stock_prices = bundle.prices.copy()
+            stock_prices["ts_code"] = code
+            extra_prices.append(stock_prices)
+        bundle.prices = pd.concat([bundle.prices, *extra_prices], ignore_index=True)
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+
+        basic_logs = result.logs[result.logs["stage"] == "基础股票池"]
+        reasons = dict(zip(basic_logs["ts_code"], basic_logs["reason"]))
+        self.assertEqual(reasons["000002.SZ"], "本地行情数据缺失")
+        self.assertEqual(reasons["000003.BJ"], "北交所股票已排除")
+        self.assertEqual(reasons["000004.SZ"], "ST、*ST 或退市相关股票")
+        self.assertEqual(reasons["000005.SZ"], "上市不足 250 天")
+
+    def test_decomposition_has_four_layers(self):
+        bundle = _sample_bundle()
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230331",
+            buy_start="20230403",
+            buy_end="20230531",
+            trade_end="20230630",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=None,
+        )
+        result = run_decomposition(bundle, params)
+        self.assertEqual(set(result.keys()), {"price", "liquidity", "quality", "full"})
+
+
+def _single_stock_path(closes):
+    dates = pd.bdate_range("2023-01-02", periods=len(closes))
+    prices = []
+    for date, close in zip(dates, closes):
+        prices.append(
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": date.strftime("%Y%m%d"),
+                "open": close,
+                "high": close * 1.01,
+                "low": close * 0.99,
+                "close": close,
+                "pre_close": close,
+                "vol": 100000,
+                "amount": 50000,
+                "adj_factor": 1,
+                "up_limit": close * 1.1,
+                "down_limit": close * 0.9,
+            }
+        )
+    stock_basic = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "name": "样本股份",
+                "industry": "软件服务",
+                "market": "主板",
+                "list_date": "20000101",
+                "list_status": "L",
+            }
+        ]
+    )
+    fina = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "ann_date": "20230103",
+                "end_date": "20221231",
+                "roe": 12,
+                "revenue_yoy": 20,
+                "profit_yoy": 20,
+                "debt_to_assets": 30,
+                "ocf_to_profit": 0.8,
+                "grossprofit_margin": 40,
+                "netprofit_margin": 15,
+            }
+        ]
+    )
+    daily_basic = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20230103",
+                "pe_ttm": 20,
+                "pb": 2,
+                "total_mv": 100,
+            }
+        ]
+    )
+    return DataBundle(
+        prices=pd.DataFrame(prices),
+        stock_basic=stock_basic,
+        daily_basic=daily_basic,
+        fina_indicator=fina,
+        income=pd.DataFrame(),
+        balancesheet=pd.DataFrame(),
+        cashflow=pd.DataFrame(),
+    )
+
+
+def _sample_bundle():
+    dates = pd.bdate_range("2023-01-02", "2023-06-30")
+    prices = pd.concat(
+        [
+            _price_path("000001.SZ", dates, start=10, peak=20, trough=13.5, finish=17),
+            _price_path("000002.SZ", dates, start=8, peak=16, trough=11.2, finish=9),
+            _price_path("688001.SH", dates, start=30, peak=60, trough=40, finish=72),
+        ],
+        ignore_index=True,
+    )
+    stock_basic = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "symbol": "000001",
+                "name": "样例银行",
+                "industry": "银行",
+                "market": "主板",
+                "list_date": "19910403",
+                "list_status": "L",
+            },
+            {
+                "ts_code": "000002.SZ",
+                "symbol": "000002",
+                "name": "样例地产",
+                "industry": "房地产",
+                "market": "主板",
+                "list_date": "19910129",
+                "list_status": "L",
+            },
+            {
+                "ts_code": "688001.SH",
+                "symbol": "688001",
+                "name": "样例科技",
+                "industry": "软件服务",
+                "market": "科创板",
+                "list_date": "20190722",
+                "list_status": "L",
+            },
+        ]
+    )
+    daily_basic = pd.DataFrame(
+        [
+            {"ts_code": "000001.SZ", "trade_date": "20230331", "pe_ttm": 6, "pb": 0.7, "total_mv": 1000},
+            {"ts_code": "000002.SZ", "trade_date": "20230331", "pe_ttm": 30, "pb": 2.5, "total_mv": 500},
+            {"ts_code": "688001.SH", "trade_date": "20230331", "pe_ttm": 45, "pb": 4.0, "total_mv": 800},
+        ]
+    )
+    fina_indicator = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "ann_date": "20230325",
+                "end_date": "20221231",
+                "roe": 12,
+                "revenue_yoy": 8,
+                "profit_yoy": 10,
+                "debt_to_assets": 92,
+                "ocf_to_profit": 0.8,
+                "grossprofit_margin": 40,
+                "netprofit_margin": 25,
+            },
+            {
+                "ts_code": "000002.SZ",
+                "ann_date": "20230325",
+                "end_date": "20221231",
+                "roe": 2,
+                "revenue_yoy": -35,
+                "profit_yoy": -80,
+                "debt_to_assets": 88,
+                "ocf_to_profit": -1,
+                "grossprofit_margin": 10,
+                "netprofit_margin": 2,
+            },
+            {
+                "ts_code": "688001.SH",
+                "ann_date": "20230325",
+                "end_date": "20221231",
+                "roe": 18,
+                "revenue_yoy": 35,
+                "profit_yoy": 42,
+                "debt_to_assets": 25,
+                "ocf_to_profit": 0.6,
+                "grossprofit_margin": 55,
+                "netprofit_margin": 21,
+            },
+        ]
+    )
+    return DataBundle(
+        prices=prices,
+        stock_basic=stock_basic,
+        daily_basic=daily_basic,
+        fina_indicator=fina_indicator,
+        income=pd.DataFrame(),
+        balancesheet=pd.DataFrame(),
+        cashflow=pd.DataFrame(),
+    )
+
+
+def _price_path(
+    ts_code: str,
+    dates: pd.DatetimeIndex,
+    start: float,
+    peak: float,
+    trough: float,
+    finish: float,
+) -> pd.DataFrame:
+    values = []
+    n = len(dates)
+    for idx, day in enumerate(dates):
+        if idx < n * 0.35:
+            t = idx / (n * 0.35)
+            close = start + (peak - start) * t
+        elif idx < n * 0.62:
+            t = (idx - n * 0.35) / (n * 0.27)
+            close = peak + (trough - peak) * t
+        else:
+            t = (idx - n * 0.62) / (n * 0.38)
+            close = trough + (finish - trough) * t
+        open_price = close * 1.005
+        values.append(
+            {
+                "ts_code": ts_code,
+                "trade_date": day.strftime("%Y%m%d"),
+                "open": round(open_price, 2),
+                "high": round(max(open_price, close) * 1.02, 2),
+                "low": round(min(open_price, close) * 0.98, 2),
+                "close": round(close, 2),
+                "pre_close": round(close * 0.99, 2),
+                "change": 0,
+                "pct_chg": 0,
+                "vol": 1000000,
+                "amount": 80_000,
+                "adj_factor": 1.0,
+                "up_limit": round(close * 1.10, 2),
+                "down_limit": round(close * 0.90, 2),
+            }
+        )
+    return pd.DataFrame(values)
+
+
+if __name__ == "__main__":
+    unittest.main()

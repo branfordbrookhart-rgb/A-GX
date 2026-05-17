@@ -1,0 +1,6 @@
+pandas>=2.0
+duckdb>=0.10
+streamlit>=1.32
+tushare>=1.4
+openpyxl>=3.1
+pytest>=8.0

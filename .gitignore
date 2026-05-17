@@ -1,0 +1,39 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local app state
+data/
+exports/
+.local/
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets
+.env
+.env.*
+config.json
+*.token
+
+# Build and logs
+build/
+dist/
+*.egg-info/
+*.log
+
+# Editor state
+.vscode/
+.idea/
