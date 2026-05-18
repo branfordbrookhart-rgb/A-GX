@@ -3,6 +3,7 @@ import unittest
 import pandas as pd
 
 from strategy_tool import BacktestParams, CostModel, QualityThresholds, run_backtest, run_decomposition
+from strategy_tool.backtest import _latest_records_by_signal
 from strategy_tool.models import DataBundle
 
 
@@ -75,6 +76,51 @@ class BacktestRulesTest(unittest.TestCase):
         self.assertEqual(result.trades.iloc[0]["exit_reason"], "止盈")
         self.assertEqual(result.trades.iloc[0]["exit_date"], "20230105")
 
+    def test_stop_loss_wins_when_stop_and_take_profit_hit_same_day(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        hit_day = bundle.prices["trade_date"] == "20230105"
+        bundle.prices.loc[hit_day, "open"] = 14
+        bundle.prices.loc[hit_day, "high"] = 20
+        bundle.prices.loc[hit_day, "low"] = 12
+        bundle.prices.loc[hit_day, "close"] = 16
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止损")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230105")
+        self.assertEqual(result.trades.iloc[0]["exit_price"], 12.6)
+
+    def test_missing_t_plus_one_data_marks_to_last_available_price(self):
+        bundle = _single_stock_path([10, 20, 14])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "缺少T+1数据盯市")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230104")
+        self.assertTrue(bool(result.trades.iloc[0]["is_open"]))
+
     def test_financial_future_data_is_not_used(self):
         bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
         bundle.fina_indicator = pd.DataFrame(
@@ -105,6 +151,30 @@ class BacktestRulesTest(unittest.TestCase):
         result = run_backtest(bundle, params)
         self.assertTrue(result.trades.empty)
         self.assertIn("财务数据", result.logs["stage"].tolist())
+
+    def test_latest_records_by_signal_batches_mixed_codes_and_dates(self):
+        source = pd.DataFrame(
+            [
+                {"ts_code": "000002.SZ", "ann_date": "20230101", "roe": 8},
+                {"ts_code": "000001.SZ", "ann_date": "20230101", "roe": 10},
+                {"ts_code": "000001.SZ", "ann_date": "20230105", "roe": 15},
+                {"ts_code": "000002.SZ", "ann_date": "20230110", "roe": 18},
+                {"ts_code": "000003.SZ", "ann_date": "20230101", "roe": 99},
+            ]
+        )
+        signals = pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "signal_date": "20230104"},
+                {"ts_code": "000002.SZ", "signal_date": "20230104"},
+                {"ts_code": "000001.SZ", "signal_date": "20230106"},
+                {"ts_code": "000004.SZ", "signal_date": "20230106"},
+            ]
+        )
+
+        result = _latest_records_by_signal(source, signals, "ann_date", "fin_")
+
+        self.assertEqual(result["fin_roe"].tolist()[:3], [10, 8, 15])
+        self.assertTrue(pd.isna(result.loc[3, "fin_roe"]))
 
     def test_sequential_quality_filter_logs_first_failure_only(self):
         bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
@@ -190,6 +260,38 @@ class BacktestRulesTest(unittest.TestCase):
 
         self.assertFalse(result.trades.empty)
         self.assertNotIn("财务数据", result.logs["stage"].tolist())
+
+    def test_stage_columns_stay_monotonic_after_early_failure(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        bundle.fina_indicator = pd.DataFrame()
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+        )
+
+        result = run_backtest(bundle, params)
+        signal = result.signals.iloc[0]
+
+        self.assertEqual(signal["first_failure_stage"], "财务数据")
+        self.assertFalse(bool(signal["stage_financial_pass"]))
+        for column in [
+            "stage_roe_pass",
+            "stage_revenue_pass",
+            "stage_profit_pass",
+            "stage_ocf_pass",
+            "stage_debt_pass",
+            "stage_loss_pass",
+        ]:
+            self.assertFalse(bool(signal[column]))
+        self.assertFalse(bool(signal["quality_pass"]))
+        self.assertNotIn("ROE", result.logs["stage"].tolist())
 
     def test_loss_company_filter_uses_parent_net_profit_first(self):
         bundle = _single_stock_path([10, 20, 14, 17, 18, 19])

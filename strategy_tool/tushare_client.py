@@ -14,6 +14,7 @@ from .storage import (
     completed_daily_basic_dates_from_existing_data,
     completed_index_codes_from_existing_data,
     completed_price_codes_from_existing_data,
+    completed_price_dates_from_existing_data,
     completed_sync_items_with_rows,
     incomplete_sync_items,
     completed_sync_items,
@@ -406,12 +407,11 @@ def fetch_daily_bundle(
     skipped_prices = 0
     skipped_daily_basic = 0
 
-    codes = _stock_codes(token)
     trade_dates = _open_trade_dates(pro, start_date, end_date)
-    total_steps = len(codes) + len(trade_dates)
-    completed_price_codes = _completed_items_for_resume(
+    total_steps = len(trade_dates) * 2
+    completed_price_dates = _completed_items_for_resume(
         "prices",
-        lambda start, end: completed_price_codes_from_existing_data(
+        lambda start, end: completed_price_dates_from_existing_data(
             start, end, open_dates=trade_dates
         ),
         start_date,
@@ -427,11 +427,11 @@ def fetch_daily_bundle(
         end_date,
         resume,
     )
-    completed_price_codes = completed_price_codes & set(codes)
+    completed_price_dates = completed_price_dates & set(trade_dates)
     completed_daily_basic_dates = completed_daily_basic_dates & set(trade_dates)
     active_total = max(
         0,
-        total_steps - len(completed_price_codes) - len(completed_daily_basic_dates),
+        total_steps - len(completed_price_dates) - len(completed_daily_basic_dates),
     )
     active_completed = 0
 
@@ -450,7 +450,7 @@ def fetch_daily_bundle(
         phase_label="准备同步",
         completed=completed_steps,
         total=total_steps,
-        stock_total=len(codes),
+        stock_total=0,
         trade_date_total=len(trade_dates),
         prices=total_prices,
         daily_basic=total_basic,
@@ -461,8 +461,8 @@ def fetch_daily_bundle(
         **progress_state(),
     )
 
-    for stock_index, ts_code in enumerate(codes, start=1):
-        if ts_code in completed_price_codes:
+    for date_index, trade_date in enumerate(trade_dates, start=1):
+        if trade_date in completed_price_dates:
             skipped_prices += 1
             completed_steps += 1
             _emit_progress(
@@ -470,9 +470,9 @@ def fetch_daily_bundle(
                 phase="prices",
                 phase_label="日线/复权/涨跌停",
                 action="skipped",
-                item=ts_code,
-                phase_completed=stock_index,
-                phase_total=len(codes),
+                item=trade_date,
+                phase_completed=date_index,
+                phase_total=len(trade_dates),
                 completed=completed_steps,
                 total=total_steps,
                 prices=total_prices,
@@ -490,9 +490,9 @@ def fetch_daily_bundle(
             phase="prices",
             phase_label="日线/复权/涨跌停",
             action="fetching",
-            item=ts_code,
-            phase_completed=stock_index - 1,
-            phase_total=len(codes),
+            item=trade_date,
+            phase_completed=date_index - 1,
+            phase_total=len(trade_dates),
             completed=completed_steps,
             total=total_steps,
             prices=total_prices,
@@ -505,9 +505,9 @@ def fetch_daily_bundle(
         )
         item_errors = []
         daily, error = _fetch_frame_with_retry(
-            lambda: pro.daily(ts_code=ts_code, start_date=start_date, end_date=end_date),
+            lambda trade_date=trade_date: _daily_by_trade_date(pro, trade_date, token),
             "daily",
-            ts_code,
+            trade_date,
             progress,
             completed_steps,
             total_steps,
@@ -522,11 +522,9 @@ def fetch_daily_bundle(
         if error:
             item_errors.append(error)
         adj, error = _fetch_frame_with_retry(
-            lambda: pro.adj_factor(
-                ts_code=ts_code, start_date=start_date, end_date=end_date
-            ),
+            lambda trade_date=trade_date: _adj_factor_by_trade_date(pro, trade_date, token),
             "adj_factor",
-            ts_code,
+            trade_date,
             progress,
             completed_steps,
             total_steps,
@@ -541,11 +539,9 @@ def fetch_daily_bundle(
         if error:
             item_errors.append(error)
         limits, error = _fetch_frame_with_retry(
-            lambda: pro.stk_limit(
-                ts_code=ts_code, start_date=start_date, end_date=end_date
-            ),
+            lambda trade_date=trade_date: _stk_limit_by_trade_date(pro, trade_date, token),
             "stk_limit",
-            ts_code,
+            trade_date,
             progress,
             completed_steps,
             total_steps,
@@ -581,7 +577,7 @@ def fetch_daily_bundle(
         )
         record_sync_progress(
             "prices",
-            ts_code,
+            trade_date,
             start_date,
             end_date,
             len(daily),
@@ -595,9 +591,9 @@ def fetch_daily_bundle(
             phase="prices",
             phase_label="日线/复权/涨跌停",
             action="completed",
-            item=ts_code,
-            phase_completed=stock_index,
-            phase_total=len(codes),
+            item=trade_date,
+            phase_completed=date_index,
+            phase_total=len(trade_dates),
             completed=completed_steps,
             total=total_steps,
             last_rows=len(daily),
@@ -728,13 +724,13 @@ def fetch_daily_bundle(
     aggregate_weekly_monthly()
     completed_prices_after = _completed_items_for_resume(
         "prices",
-        lambda start, end: completed_price_codes_from_existing_data(
+        lambda start, end: completed_price_dates_from_existing_data(
             start, end, open_dates=trade_dates
         ),
         start_date,
         end_date,
         True,
-    ) & set(codes)
+    ) & set(trade_dates)
     completed_daily_basic_after = _completed_items_for_resume(
         "daily_basic",
         lambda start, end: completed_daily_basic_dates_from_existing_data(
@@ -744,7 +740,7 @@ def fetch_daily_bundle(
         end_date,
         True,
     ) & set(trade_dates)
-    remaining_prices = max(0, len(set(codes) - completed_prices_after))
+    remaining_prices = max(0, len(set(trade_dates) - completed_prices_after))
     remaining_daily_basic = max(0, len(set(trade_dates) - completed_daily_basic_after))
     result = {
         "prices": total_prices,
@@ -776,6 +772,39 @@ def fetch_daily_bundle(
 
 def _has_merge_keys(df: pd.DataFrame) -> bool:
     return not df.empty and {"ts_code", "trade_date"}.issubset(df.columns)
+
+
+def _daily_by_trade_date(pro, trade_date: str, token: Optional[str]) -> pd.DataFrame:
+    try:
+        return pro.daily(trade_date=trade_date)
+    except TypeError:
+        frames = [
+            pro.daily(ts_code=code, start_date=trade_date, end_date=trade_date)
+            for code in _stock_codes(token)
+        ]
+        return pd.concat([frame for frame in frames if not frame.empty], ignore_index=True) if frames else pd.DataFrame()
+
+
+def _adj_factor_by_trade_date(pro, trade_date: str, token: Optional[str]) -> pd.DataFrame:
+    try:
+        return pro.adj_factor(ts_code="", trade_date=trade_date)
+    except TypeError:
+        frames = [
+            pro.adj_factor(ts_code=code, start_date=trade_date, end_date=trade_date)
+            for code in _stock_codes(token)
+        ]
+        return pd.concat([frame for frame in frames if not frame.empty], ignore_index=True) if frames else pd.DataFrame()
+
+
+def _stk_limit_by_trade_date(pro, trade_date: str, token: Optional[str]) -> pd.DataFrame:
+    try:
+        return pro.stk_limit(trade_date=trade_date)
+    except TypeError:
+        frames = [
+            pro.stk_limit(ts_code=code, start_date=trade_date, end_date=trade_date)
+            for code in _stock_codes(token)
+        ]
+        return pd.concat([frame for frame in frames if not frame.empty], ignore_index=True) if frames else pd.DataFrame()
 
 
 def _completed_items_for_resume(

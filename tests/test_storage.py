@@ -76,6 +76,71 @@ def test_upsert_adds_new_columns_to_existing_table(tmp_path, monkeypatch):
     assert result.loc[0, "down_limit"] == 9.0
 
 
+def test_read_table_can_select_existing_columns(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    prices = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20240102",
+                "open": 10.0,
+                "close": 10.5,
+            }
+        ]
+    )
+    storage.upsert_table("prices", prices, ["ts_code", "trade_date"])
+
+    result = storage.read_table("prices", columns=("ts_code", "close", "missing_col"))
+
+    assert result.to_dict("records") == [{"ts_code": "000001.SZ", "close": 10.5}]
+
+
+def test_load_bundle_skips_unused_financial_tables_by_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    prices = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20240102",
+                "open": 10.0,
+                "high": 11.0,
+                "low": 9.5,
+                "close": 10.5,
+                "pre_close": 10.0,
+                "amount": 10000.0,
+                "adj_factor": 1.0,
+                "up_limit": 11.5,
+                "down_limit": 9.5,
+                "unused_price_col": "drop me",
+            }
+        ]
+    )
+    daily_basic = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20240102",
+                "pe_ttm": 12.0,
+                "pb": 1.2,
+                "extra": "drop me",
+            }
+        ]
+    )
+    balancesheet = pd.DataFrame([{"ts_code": "000001.SZ", "ann_date": "20240101"}])
+    cashflow = pd.DataFrame([{"ts_code": "000001.SZ", "ann_date": "20240101"}])
+    storage.upsert_table("prices", prices, ["ts_code", "trade_date"])
+    storage.upsert_table("daily_basic", daily_basic, ["ts_code", "trade_date"])
+    storage.upsert_table("balancesheet", balancesheet, ["ts_code", "ann_date"])
+    storage.upsert_table("cashflow", cashflow, ["ts_code", "ann_date"])
+
+    bundle = storage.load_bundle("20240101", "20240131")
+
+    assert "unused_price_col" not in bundle.prices.columns
+    assert "extra" not in bundle.daily_basic.columns
+    assert bundle.balancesheet.empty
+    assert bundle.cashflow.empty
+
+
 def test_missing_sync_intervals_merges_successful_ranges(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
     storage.record_sync_progress("income", "000001.SZ", "20240101", "20240131", 2)

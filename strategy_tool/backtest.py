@@ -118,7 +118,7 @@ def _build_backtest_context(
     _emit_backtest_progress(progress, "流动性筛选", 5, total_steps)
     signals = _add_liquidity(prices, signals, params)
     _emit_backtest_progress(progress, "财务质量匹配", 6, total_steps)
-    signals = _add_quality_snapshot(data, signals, stock_basic, thresholds)
+    signals = _add_quality_snapshot(data, signals, stock_basic, thresholds, params)
     _emit_backtest_progress(progress, "逐项质量筛选", 7, total_steps)
     signals = _apply_sequential_filters(signals, params, thresholds)
     _emit_backtest_progress(progress, "可成交性检查", 8, total_steps)
@@ -221,19 +221,25 @@ def _emit_backtest_progress(
 def _prepare_price_frame(prices: pd.DataFrame, params: BacktestParams) -> pd.DataFrame:
     if prices is None or prices.empty:
         return pd.DataFrame()
-    df = prices.copy()
-    df["trade_date"] = df["trade_date"].map(_date_str)
-    df = df.sort_values(["ts_code", "trade_date"]).reset_index(drop=True)
+    start_date = min(_date_str(params.observation_start), _date_str(params.buy_start))
+    end_date = _date_str(params.trade_end)
+    trade_dates = _date_text_series(prices["trade_date"])
+    mask = trade_dates.between(start_date, end_date)
+    df = prices.loc[mask].copy()
+    if df.empty:
+        return pd.DataFrame()
+    df["trade_date"] = trade_dates.loc[mask].values
+    df = df.reset_index(drop=True)
 
     if "adj_factor" in df.columns and df["adj_factor"].notna().any():
-        anchor = (
-            df[df["trade_date"] <= _date_str(params.trade_end)]
-            .dropna(subset=["adj_factor"])
-            .sort_values(["ts_code", "trade_date"])
-            .groupby("ts_code")
-            .tail(1)[["ts_code", "adj_factor"]]
-            .rename(columns={"adj_factor": "anchor_adj_factor"})
-        )
+        anchor_source = df[df["trade_date"] <= end_date].dropna(subset=["adj_factor"])
+        if anchor_source.empty:
+            anchor = pd.DataFrame(columns=["ts_code", "anchor_adj_factor"])
+        else:
+            anchor_idx = anchor_source.groupby("ts_code")["trade_date"].idxmax()
+            anchor = anchor_source.loc[anchor_idx, ["ts_code", "adj_factor"]].rename(
+                columns={"adj_factor": "anchor_adj_factor"}
+            )
         df = df.merge(anchor, on="ts_code", how="left")
         df["adj_ratio"] = df["adj_factor"] / df["anchor_adj_factor"]
     else:
@@ -252,6 +258,22 @@ def _prepare_price_frame(prices: pd.DataFrame, params: BacktestParams) -> pd.Dat
         df["amount_yuan"] = pd.NA
 
     return df
+
+
+def _date_text_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series.dt.strftime("%Y%m%d")
+    first_valid = series.dropna().head(1)
+    if not first_valid.empty:
+        first = first_valid.iloc[0]
+        if isinstance(first, str) and "-" not in first and "/" not in first:
+            return series
+    return (
+        series.astype(str)
+        .str.replace("-", "", regex=False)
+        .str.replace("/", "", regex=False)
+        .str.slice(0, 8)
+    )
 
 
 def _prepare_stock_basic(stock_basic: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
@@ -429,25 +451,27 @@ def _add_quality_snapshot(
     signals: pd.DataFrame,
     stock_basic: pd.DataFrame,
     thresholds: QualityThresholds,
+    params: BacktestParams,
 ) -> pd.DataFrame:
     if signals.empty:
         return signals
     result = signals.copy()
+    if params.use_liquidity_filter and "liquidity_pass" in result.columns:
+        match_mask = result["liquidity_pass"].fillna(False)
+    else:
+        match_mask = pd.Series(True, index=result.index)
+    signal_dates = result.loc[match_mask, ["ts_code", "signal_date"]]
+    signal_codes = set(signal_dates["ts_code"].dropna().astype(str).unique().tolist())
     financial = _latest_records_by_signal(
-        _normalize_financial_frame(data.fina_indicator),
-        result[["ts_code", "signal_date"]],
+        _normalize_financial_frame(_filter_source_codes(data.fina_indicator, signal_codes)),
+        signal_dates,
         "ann_date",
         prefix="fin_",
     )
-    valuation = _latest_records_by_signal(
-        _normalize_daily_basic(data.daily_basic),
-        result[["ts_code", "signal_date"]],
-        "trade_date",
-        prefix="val_",
-    )
+    valuation = _latest_daily_basic_by_signal(data.daily_basic, signal_dates)
     income = _latest_records_by_signal(
-        _normalize_income_frame(data.income),
-        result[["ts_code", "signal_date"]],
+        _normalize_income_frame(_filter_source_codes(data.income, signal_codes)),
+        signal_dates,
         "ann_date",
         prefix="income_",
     )
@@ -460,6 +484,16 @@ def _add_quality_snapshot(
     )
     result = _compute_quality_score(result)
     return result
+
+
+def _filter_source_codes(df: pd.DataFrame, codes: set[str]) -> pd.DataFrame:
+    if df is None:
+        return pd.DataFrame()
+    if df.empty or "ts_code" not in df.columns:
+        return df
+    if not codes:
+        return pd.DataFrame(columns=df.columns)
+    return df[df["ts_code"].isin(codes)].copy()
 
 
 def _normalize_financial_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -507,6 +541,69 @@ def _normalize_daily_basic(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _latest_daily_basic_by_signal(
+    source: pd.DataFrame,
+    signal_dates: pd.DataFrame,
+) -> pd.DataFrame:
+    base_cols = ["ts_code", "signal_date"]
+    base = signal_dates[base_cols].drop_duplicates().copy()
+    if base.empty:
+        return base
+    if source is None or source.empty or "ts_code" not in source.columns or "trade_date" not in source.columns:
+        return base
+
+    base["signal_date"] = _date_text_series(base["signal_date"])
+    value_cols = ["trade_date", "pe_ttm", "pb", "total_mv", "circ_mv", "turnover_rate"]
+    lookup = _daily_basic_lookup(source)
+    lookup_index = pd.MultiIndex.from_frame(
+        base[["ts_code", "signal_date"]].rename(columns={"signal_date": "trade_date"})
+    )
+    matched = lookup.reindex(lookup_index).reset_index(drop=True)
+    result = pd.concat([base.reset_index(drop=True), matched], axis=1)
+
+    missing = ~result["_matched_daily_basic"].eq(True)
+    result = result.drop(columns=["_matched_daily_basic"])
+    if missing.any():
+        fallback = _latest_records_by_signal(
+            _normalize_daily_basic(_filter_source_codes(source, set(result.loc[missing, "ts_code"]))),
+            result.loc[missing, base_cols],
+            "trade_date",
+            prefix="val_",
+        )
+        result = result.merge(fallback, on=base_cols, how="left", suffixes=("", "_fallback"))
+        for col in [f"val_{col}" for col in value_cols]:
+            fallback_col = f"{col}_fallback"
+            if fallback_col in result.columns:
+                if result[fallback_col].notna().any():
+                    fill_mask = result[col].isna() & result[fallback_col].notna()
+                    result.loc[fill_mask, col] = result.loc[fill_mask, fallback_col]
+                result = result.drop(columns=[fallback_col])
+    return result.reset_index(drop=True)
+
+
+def _daily_basic_lookup(source: pd.DataFrame) -> pd.DataFrame:
+    cached = source.attrs.get("_daily_basic_lookup")
+    if cached is not None:
+        return cached
+    trade_dates = _date_text_series(source["trade_date"])
+    cols = ["pe_ttm", "pb", "total_mv", "circ_mv", "turnover_rate"]
+    existing = [col for col in cols if col in source.columns]
+    lookup = source[["ts_code", *existing]].copy()
+    lookup["trade_date"] = trade_dates.values
+    for col in cols:
+        if col not in lookup.columns:
+            lookup[col] = pd.NA
+    lookup["val_trade_date"] = lookup["trade_date"]
+    lookup["_matched_daily_basic"] = True
+    lookup = lookup.set_index(["ts_code", "trade_date"])
+    if not lookup.index.is_unique:
+        lookup = lookup[~lookup.index.duplicated(keep="last")]
+    lookup = lookup.rename(columns={col: f"val_{col}" for col in cols})
+    lookup = lookup[["val_trade_date", *[f"val_{col}" for col in cols], "_matched_daily_basic"]]
+    source.attrs["_daily_basic_lookup"] = lookup
+    return lookup
+
+
 def _first_existing(df: pd.DataFrame, names: Tuple[str, ...]) -> pd.Series:
     values = None
     for name in names:
@@ -527,44 +624,46 @@ def _latest_records_by_signal(
     base = signal_dates[base_cols].drop_duplicates().copy()
     if base.empty:
         return base
-    if source is None or source.empty or date_col not in source.columns:
-        return signal_dates[base_cols].drop_duplicates().copy()
+    if (
+        source is None
+        or source.empty
+        or "ts_code" not in source.columns
+        or date_col not in source.columns
+    ):
+        return base
 
     source = source.copy()
-    source[date_col] = source[date_col].map(_date_str)
-    source = source[source["ts_code"].isin(base["ts_code"].dropna().unique())].copy()
-    source["_source_dt"] = pd.to_datetime(source[date_col], format="%Y%m%d", errors="coerce")
-    source = source[source["_source_dt"].notna()].sort_values(["ts_code", "_source_dt"])
+    codes = base["ts_code"].dropna().unique()
+    source = source[source["ts_code"].isin(codes)].copy()
+    if source.empty:
+        return base
 
-    base["signal_date"] = base["signal_date"].map(_date_str)
+    max_signal_date = base["signal_date"].map(_date_str).max()
+    source[date_col] = _date_text_series(source[date_col])
+    if max_signal_date:
+        source = source[source[date_col] <= max_signal_date]
+        if source.empty:
+            return base
+    source["_source_dt"] = pd.to_datetime(source[date_col], format="%Y%m%d", errors="coerce")
+    source = source[source["_source_dt"].notna()]
+    if source.empty:
+        return base
+
+    base["signal_date"] = _date_text_series(base["signal_date"])
     base["_signal_dt"] = pd.to_datetime(base["signal_date"], format="%Y%m%d", errors="coerce")
     base["_order"] = range(len(base))
 
-    source_groups = {
-        code: frame.drop(columns=["ts_code"]).sort_values("_source_dt")
-        for code, frame in source.groupby("ts_code", sort=False)
-    }
-    merged_frames = []
     source_cols = [col for col in source.columns if col not in ("ts_code", "_source_dt")]
-    empty_values = {col: pd.NA for col in source_cols}
-    for code, left in base.groupby("ts_code", sort=False):
-        left = left.sort_values("_signal_dt").copy()
-        right = source_groups.get(code)
-        if right is None or right.empty:
-            for col, value in empty_values.items():
-                left[col] = value
-            merged_frames.append(left)
-            continue
-        merged = pd.merge_asof(
-            left,
-            right,
-            left_on="_signal_dt",
-            right_on="_source_dt",
-            direction="backward",
-        )
-        merged_frames.append(merged)
-
-    merged = pd.concat(merged_frames, ignore_index=True).sort_values("_order")
+    left = base.sort_values(["_signal_dt", "ts_code"], kind="mergesort").copy()
+    right = source.sort_values(["_source_dt", "ts_code"], kind="mergesort").copy()
+    merged = pd.merge_asof(
+        left,
+        right,
+        left_on="_signal_dt",
+        right_on="_source_dt",
+        by="ts_code",
+        direction="backward",
+    ).sort_values("_order", kind="mergesort")
     prefixed_cols = {
         col: f"{prefix}{col}"
         for col in source_cols
@@ -590,7 +689,7 @@ def _apply_sequential_filters(
 
     def reject(mask: pd.Series, stage: str, reason: str) -> None:
         nonlocal active
-        failed = active & mask.fillna(False)
+        failed = active & mask.reindex(out.index, fill_value=False).fillna(False)
         if failed.any():
             out.loc[failed, "first_failure_stage"] = stage
             out.loc[failed, "first_failure_reason"] = reason
@@ -608,8 +707,8 @@ def _apply_sequential_filters(
     debt = _numeric_col(out, "fin_debt_to_assets")
     ocf = _numeric_col(out, "fin_ocf_to_profit")
 
-    has_financial = roe.notna() | revenue_yoy.notna() | profit_yoy.notna()
     if params.use_quality_filter and thresholds.require_financial_snapshot:
+        has_financial = roe.notna() | revenue_yoy.notna() | profit_yoy.notna()
         reject(~has_financial, "财务数据", "缺少信号日前已公告财务数据")
     else:
         out["stage_financial_pass"] = active
@@ -680,18 +779,35 @@ def _stage_key(stage: str) -> str:
     }.get(stage, stage)
 
 
-def _loss_company_mask(out: pd.DataFrame) -> pd.Series:
-    parent_profit = _numeric_col(out, "income_n_income_attr_p")
-    eps = _numeric_col(out, "fin_eps")
-    dt_eps = _numeric_col(out, "fin_dt_eps")
+def _loss_company_mask(
+    out: pd.DataFrame,
+    active_index: Optional[pd.Index] = None,
+) -> pd.Series:
+    index = active_index if active_index is not None else out.index
+    parent_profit = _numeric_col_for_index(out, "income_n_income_attr_p", index)
+    eps = _numeric_col_for_index(out, "fin_eps", index)
+    dt_eps = _numeric_col_for_index(out, "fin_dt_eps", index)
     eps = eps.combine_first(dt_eps)
-    out["loss_filter_source"] = "数据缺失"
-    out.loc[parent_profit.notna(), "loss_filter_source"] = "归母净利润"
-    out.loc[parent_profit.isna() & eps.notna(), "loss_filter_source"] = "EPS兜底"
-    out["loss_filter_value"] = parent_profit.combine_first(eps)
+    if "loss_filter_source" not in out.columns:
+        out["loss_filter_source"] = pd.NA
+    if "loss_filter_value" not in out.columns:
+        out["loss_filter_value"] = pd.NA
+    out.loc[index, "loss_filter_source"] = "数据缺失"
+    out.loc[parent_profit[parent_profit.notna()].index, "loss_filter_source"] = "归母净利润"
+    out.loc[
+        parent_profit[parent_profit.isna() & eps.notna()].index,
+        "loss_filter_source",
+    ] = "EPS兜底"
+    out.loc[index, "loss_filter_value"] = parent_profit.combine_first(eps)
     return (parent_profit.notna() & (parent_profit <= 0)) | (
         parent_profit.isna() & eps.notna() & (eps <= 0)
     )
+
+
+def _numeric_col_for_index(df: pd.DataFrame, col: str, index: pd.Index) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(float("nan"), index=index, dtype="float64")
+    return pd.to_numeric(df.loc[index, col], errors="coerce")
 
 
 def _compute_quality_pass(df: pd.DataFrame, thresholds: QualityThresholds) -> pd.DataFrame:
@@ -821,12 +937,10 @@ def _simulate_trades(
 ) -> pd.DataFrame:
     if signals.empty:
         return pd.DataFrame()
+    exits = _build_exit_plan(prices, signals, params, use_stop_rules)
+    if not exits:
+        return pd.DataFrame()
     rows = []
-    signal_codes = set(signals["ts_code"].dropna().astype(str).unique().tolist())
-    price_groups = {
-        code: frame for code, frame in prices[prices["ts_code"].isin(signal_codes)].groupby("ts_code")
-    }
-    trade_end = _date_str(params.trade_end)
     total = len(signals)
     for index, (_, signal) in enumerate(signals.iterrows(), start=1):
         if index == 1 or index == total or index % 25 == 0:
@@ -839,42 +953,105 @@ def _simulate_trades(
                 sub_total=total,
                 item=str(signal.get("ts_code", "")),
             )
-        code = signal["ts_code"]
-        signal_date = _date_str(signal["signal_date"])
+        exit_info = exits.get(index - 1)
+        if exit_info is None:
+            continue
         buy_price = float(signal["buy_price"])
-        holding = price_groups.get(code, pd.DataFrame())
-        holding = holding[
-            (holding["trade_date"] > signal_date) & (holding["trade_date"] <= trade_end)
-        ].sort_values("trade_date")
-        if holding.empty:
-            fallback = price_groups.get(code, pd.DataFrame())
-            fallback = fallback[fallback["trade_date"] <= trade_end].sort_values("trade_date")
-            if fallback.empty:
-                continue
-            exit_row = fallback.tail(1).iloc[0]
-            exit_price = float(exit_row["close_adj"])
-            exit_date = _date_str(exit_row["trade_date"])
-            exit_reason = "缺少T+1数据盯市"
-            is_open = True
-        else:
-            exit_date, exit_price, exit_reason, is_open = _find_exit(
-                holding,
-                buy_price,
-                params,
-                use_stop_rules,
-            )
         rows.append(
             _trade_row(
                 signal=signal,
                 buy_price=buy_price,
-                exit_date=exit_date,
-                exit_price=exit_price,
-                exit_reason=exit_reason,
-                is_open=is_open,
+                exit_date=exit_info["exit_date"],
+                exit_price=exit_info["exit_price"],
+                exit_reason=exit_info["exit_reason"],
+                is_open=exit_info["is_open"],
                 cost_model=cost_model,
             )
         )
     return pd.DataFrame(rows)
+
+
+def _build_exit_plan(
+    prices: pd.DataFrame,
+    signals: pd.DataFrame,
+    params: BacktestParams,
+    use_stop_rules: bool,
+) -> Dict[int, Dict[str, object]]:
+    trade_end = _date_str(params.trade_end)
+    signal_view = signals[["ts_code", "signal_date", "buy_price"]].copy()
+    signal_view["_signal_id"] = range(len(signal_view))
+    signal_view["signal_date"] = signal_view["signal_date"].map(_date_str)
+    signal_view["buy_price"] = pd.to_numeric(signal_view["buy_price"], errors="coerce")
+    signal_codes = set(signal_view["ts_code"].dropna().astype(str).unique().tolist())
+    price_view = prices[prices["ts_code"].astype(str).isin(signal_codes)].copy()
+    if price_view.empty:
+        return {}
+    price_view["trade_date"] = price_view["trade_date"].map(_date_str)
+    price_view = price_view[price_view["trade_date"] <= trade_end].sort_values(
+        ["ts_code", "trade_date"]
+    )
+
+    holding = price_view.merge(signal_view, on="ts_code", how="inner")
+    holding = holding[holding["trade_date"] > holding["signal_date"]].sort_values(
+        ["_signal_id", "trade_date"]
+    )
+
+    exits: Dict[int, Dict[str, object]] = {}
+    if not holding.empty:
+        if use_stop_rules:
+            holding["take_price"] = holding["buy_price"] * (1 + params.take_profit_pct / 100.0)
+            if params.stop_loss_pct is None:
+                holding["stop_hit"] = False
+                holding["stop_exec_price"] = pd.NA
+            else:
+                holding["stop_price"] = holding["buy_price"] * (1 - params.stop_loss_pct / 100.0)
+                holding["stop_hit"] = holding["low_adj"] <= holding["stop_price"]
+                holding["stop_exec_price"] = holding[["open_adj", "stop_price"]].min(axis=1)
+            holding["take_hit"] = holding["high_adj"] >= holding["take_price"]
+            holding["take_exec_price"] = holding[["open_adj", "take_price"]].max(axis=1)
+            event_rows = holding[holding["stop_hit"] | holding["take_hit"]]
+            if not event_rows.empty:
+                first_events = event_rows.groupby("_signal_id", sort=False).head(1)
+                for row in first_events.to_dict("records"):
+                    stopped = bool(row["stop_hit"])
+                    exits[int(row["_signal_id"])] = {
+                        "exit_date": _date_str(row["trade_date"]),
+                        "exit_price": float(
+                            row["stop_exec_price"] if stopped else row["take_exec_price"]
+                        ),
+                        "exit_reason": "止损" if stopped else "止盈",
+                        "is_open": False,
+                    }
+
+        remaining_holding = holding[~holding["_signal_id"].isin(exits.keys())]
+        if not remaining_holding.empty:
+            last_rows = remaining_holding.groupby("_signal_id", sort=False).tail(1)
+            for row in last_rows.to_dict("records"):
+                exits[int(row["_signal_id"])] = {
+                    "exit_date": _date_str(row["trade_date"]),
+                    "exit_price": float(row["close_adj"]),
+                    "exit_reason": "未平仓盯市",
+                    "is_open": True,
+                }
+
+    missing_holding = set(signal_view["_signal_id"].tolist()) - set(exits.keys())
+    if missing_holding:
+        fallback = price_view.merge(
+            signal_view[signal_view["_signal_id"].isin(missing_holding)],
+            on="ts_code",
+            how="inner",
+        ).sort_values(["_signal_id", "trade_date"])
+        if not fallback.empty:
+            last_rows = fallback.groupby("_signal_id", sort=False).tail(1)
+            for row in last_rows.to_dict("records"):
+                exits[int(row["_signal_id"])] = {
+                    "exit_date": _date_str(row["trade_date"]),
+                    "exit_price": float(row["close_adj"]),
+                    "exit_reason": "缺少T+1数据盯市",
+                    "is_open": True,
+                }
+
+    return exits
 
 
 def _find_exit(

@@ -65,14 +65,18 @@ def _duckdb(read_only: bool = False):
     import duckdb
 
     ensure_app_dirs()
-    return duckdb.connect(str(DB_PATH), read_only=read_only)
+    # Keep one consistent connection mode for this process.
+    # DuckDB can reject reopening the same file with different configs
+    # (e.g. first read_only=True then read_only=False).
+    _ = read_only
+    return duckdb.connect(str(DB_PATH))
 
 
 @contextmanager
 def _report_duckdb():
     ensure_app_dirs()
     if DB_PATH.exists():
-        with _duckdb(read_only=True) as con:
+        with _duckdb(read_only=False) as con:
             yield con
         return
     init_db()
@@ -512,6 +516,54 @@ def completed_daily_basic_dates_from_existing_data(
     return set(valid["trade_date"].astype(str).tolist())
 
 
+def completed_price_dates_from_existing_data(
+    start_date: str,
+    end_date: str,
+    open_dates: Optional[list[str]] = None,
+) -> set[str]:
+    init_db()
+    if not table_exists("prices") or not table_exists("trade_cal"):
+        return set()
+    if open_dates is None:
+        open_dates_df = _open_dates_for_report(None, set(), start_date, end_date)
+        open_date_values = open_dates_df["trade_date"].astype(str).tolist()
+    else:
+        open_date_values = sorted(str(date) for date in open_dates)
+        open_dates_df = pd.DataFrame({"trade_date": open_date_values})
+    if not open_date_values:
+        return set()
+
+    with _duckdb() as con:
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+            ).fetchall()
+        }
+        expected_counts = _expected_stock_counts(con, tables, open_dates_df)
+        counts = con.execute(
+            """
+            SELECT
+                CAST(trade_date AS VARCHAR) AS trade_date,
+                COUNT(*) AS row_count,
+                COUNT(DISTINCT ts_code) AS stock_count
+            FROM prices
+            WHERE trade_date >= ? AND trade_date <= ?
+            GROUP BY trade_date
+            """,
+            [start_date, end_date],
+        ).fetchdf()
+
+    merged = _merge_counts_with_expected(counts, expected_counts)
+    if merged.empty or "expected_stock_count" not in merged.columns:
+        return set()
+    valid = merged[
+        (merged["expected_stock_count"].fillna(0) > 0)
+        & (merged["stock_count"].fillna(0) >= merged["expected_stock_count"].fillna(0))
+    ].copy()
+    return set(valid["trade_date"].astype(str).tolist())
+
+
 def completed_index_codes_from_existing_data(
     start_date: str,
     end_date: str,
@@ -580,6 +632,7 @@ def read_table(
     table_name: str,
     where: Optional[str] = None,
     read_only: bool = False,
+    columns: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
     if read_only:
         if not DB_PATH.exists():
@@ -588,10 +641,18 @@ def read_table(
         init_db()
     if not table_exists(table_name, read_only=read_only):
         return pd.DataFrame()
-    sql = f"SELECT * FROM {table_name}"
-    if where:
-        sql += f" WHERE {where}"
     with _duckdb(read_only=read_only) as con:
+        if columns is None:
+            select_clause = "*"
+        else:
+            available = set(_table_columns(con, table_name))
+            selected = [col for col in columns if col in available]
+            if not selected:
+                return pd.DataFrame()
+            select_clause = ", ".join(_quote_identifier(col) for col in selected)
+        sql = f"SELECT {select_clause} FROM {_quote_identifier(table_name)}"
+        if where:
+            sql += f" WHERE {where}"
         return con.execute(sql).fetchdf()
 
 
@@ -1876,16 +1937,87 @@ def _format_ratio_text(ratio: float) -> str:
     return f"{percentage:.1f}%"
 
 
-def load_bundle(start_date: str, end_date: str) -> DataBundle:
+PRICE_COLUMNS = (
+    "ts_code",
+    "trade_date",
+    "open",
+    "high",
+    "low",
+    "close",
+    "pre_close",
+    "amount",
+    "amount_yuan",
+    "adj_factor",
+    "up_limit",
+    "down_limit",
+)
+
+STOCK_BASIC_COLUMNS = (
+    "ts_code",
+    "name",
+    "industry",
+    "market",
+    "list_status",
+    "list_date",
+)
+
+DAILY_BASIC_COLUMNS = (
+    "ts_code",
+    "trade_date",
+    "pe_ttm",
+    "pb",
+    "total_mv",
+    "circ_mv",
+    "turnover_rate",
+)
+
+FINA_INDICATOR_COLUMNS = (
+    "ts_code",
+    "ann_date",
+    "roe",
+    "q_roe",
+    "roe_dt",
+    "revenue_yoy",
+    "tr_yoy",
+    "or_yoy",
+    "profit_yoy",
+    "netprofit_yoy",
+    "dt_netprofit_yoy",
+    "ocf_to_profit",
+    "debt_to_assets",
+    "grossprofit_margin",
+    "grossprofit_margin_q",
+    "netprofit_margin",
+    "eps",
+    "dt_eps",
+)
+
+INCOME_COLUMNS = (
+    "ts_code",
+    "ann_date",
+    "f_ann_date",
+    "n_income_attr_p",
+)
+
+
+def load_bundle(
+    start_date: str,
+    end_date: str,
+    include_unused_financials: bool = False,
+) -> DataBundle:
     price_where = f"trade_date >= '{start_date}' AND trade_date <= '{end_date}'"
     return DataBundle(
-        prices=read_table("prices", price_where),
-        stock_basic=read_table("stock_basic"),
-        daily_basic=read_table("daily_basic", price_where),
-        fina_indicator=read_table("fina_indicator"),
-        income=read_table("income"),
-        balancesheet=read_table("balancesheet"),
-        cashflow=read_table("cashflow"),
+        prices=read_table("prices", price_where, columns=PRICE_COLUMNS),
+        stock_basic=read_table("stock_basic", columns=STOCK_BASIC_COLUMNS),
+        daily_basic=read_table("daily_basic", price_where, columns=DAILY_BASIC_COLUMNS),
+        fina_indicator=read_table(
+            "fina_indicator",
+            f"ann_date <= '{end_date}'",
+            columns=FINA_INDICATOR_COLUMNS,
+        ),
+        income=read_table("income", columns=INCOME_COLUMNS),
+        balancesheet=read_table("balancesheet") if include_unused_financials else pd.DataFrame(),
+        cashflow=read_table("cashflow") if include_unused_financials else pd.DataFrame(),
     )
 
 
@@ -1957,6 +2089,67 @@ def benchmark_report(
                     "是否跑赢": "是" if excess_return > 0 else "否",
                 }
             )
+    return pd.DataFrame(rows, columns=columns)
+
+
+def index_period_report(
+    start_date: str,
+    end_date: str,
+    code: str = "000001.SH",
+    label: str = "上证指数",
+    period: str = "W",
+) -> pd.DataFrame:
+    init_db()
+    columns = ["周期", "起始日期", "结束日期", "开盘", "最高", "最低", "收盘", "涨跌幅", "成交量", "成交额"]
+    if not table_exists("index_prices"):
+        return pd.DataFrame(columns=columns)
+    with _duckdb() as con:
+        data = con.execute(
+            """
+            SELECT
+                CAST(trade_date AS VARCHAR) AS trade_date,
+                CAST(open AS DOUBLE) AS open,
+                CAST(high AS DOUBLE) AS high,
+                CAST(low AS DOUBLE) AS low,
+                CAST(close AS DOUBLE) AS close,
+                CAST(vol AS DOUBLE) AS vol,
+                CAST(amount AS DOUBLE) AS amount
+            FROM index_prices
+            WHERE ts_code = ?
+              AND trade_date >= ?
+              AND trade_date <= ?
+              AND close IS NOT NULL
+            ORDER BY trade_date
+            """,
+            [code, start_date, end_date],
+        ).fetchdf()
+    if data.empty:
+        return pd.DataFrame(columns=columns)
+    dates = pd.to_datetime(data["trade_date"], format="%Y%m%d", errors="coerce")
+    if str(period).upper().startswith("M"):
+        data["周期"] = dates.dt.strftime("%Y-%m")
+    else:
+        iso = dates.dt.isocalendar()
+        data["周期"] = iso["year"].astype(str) + "-W" + iso["week"].astype(str).str.zfill(2)
+    rows = []
+    for period_key, frame in data.groupby("周期", sort=True):
+        frame = frame.sort_values("trade_date")
+        open_price = float(frame["open"].dropna().iloc[0]) if frame["open"].notna().any() else float(frame["close"].iloc[0])
+        close_price = float(frame["close"].iloc[-1])
+        rows.append(
+            {
+                "周期": period_key,
+                "起始日期": str(frame["trade_date"].iloc[0]),
+                "结束日期": str(frame["trade_date"].iloc[-1]),
+                "开盘": open_price,
+                "最高": float(frame["high"].max()),
+                "最低": float(frame["low"].min()),
+                "收盘": close_price,
+                "涨跌幅": close_price / open_price - 1 if open_price else 0.0,
+                "成交量": float(frame["vol"].sum(skipna=True)),
+                "成交额": float(frame["amount"].sum(skipna=True)),
+            }
+        )
     return pd.DataFrame(rows, columns=columns)
 
 
