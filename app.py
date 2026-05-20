@@ -4,6 +4,7 @@ from datetime import date
 from time import monotonic
 from typing import Any, Dict
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -39,17 +40,14 @@ from strategy_tool.parameter_sweep import (
     build_parameter_grid,
     build_range_values,
     build_rolling_date_scenarios,
-    parse_date_scenarios,
-    parse_float_list,
     rank_summary,
     run_parameter_sweep,
     sweep_date_range,
 )
 from strategy_tool.storage import (
     annual_data_status_report,
-    backtest_readiness_report,
     benchmark_report,
-    data_coverage_report,
+    index_daily_prices,
     load_bundle,
 )
 from strategy_tool.sync_progress import SyncEtaClock, estimate_remaining, progress_counts
@@ -84,19 +82,21 @@ st.markdown(
 
 
 APP_MIN_DATE = date(1990, 1, 1)
-RUN_MODES = ["单次回测", "参数批量对比", "自动寻优"]
+RUN_MODES = ["单次回测", "自动寻优"]
 
 
 def main() -> None:
     st.title("A股质量成长回撤策略工具")
     st.caption("质量成长反转 · 日线底库 · 信号漏斗 · 策略拆解")
 
-    tabs = st.tabs(["回测", "数据管理", "设置"])
+    tabs = st.tabs(["回测", "指数行情", "数据管理", "设置"])
     with tabs[0]:
         render_backtest_page()
     with tabs[1]:
-        render_data_page()
+        render_index_page()
     with tabs[2]:
+        render_data_page()
+    with tabs[3]:
         render_settings_page()
 
 
@@ -112,8 +112,8 @@ def render_backtest_page() -> None:
             buy_start = year_start
             buy_end = year_start
             trade_end = latest_date
-            x_pct = 70.0
-            take_profit_pct = 20.0
+            x_pct = 30.0
+            take_profit_pct = 60.0
         else:
             st.caption("观察期")
             obs_col1, obs_col2 = st.columns(2)
@@ -128,8 +128,8 @@ def render_backtest_page() -> None:
             buy_start = _date_input(buy_col1, "买入期开始", year_start, key="buy_start")
             buy_end = _date_input(buy_col2, "买入期结束", year_start, key="buy_end")
             trade_end = _date_input("交易截止日", latest_date, key="trade_end")
-            x_pct = st.slider("回撤触发 x%", 30.0, 95.0, 70.0, 5.0)
-            take_profit_pct = st.slider("止盈 y1%", 5.0, 100.0, 20.0, 5.0)
+            x_pct = st.slider("回撤触发 x%", 5.0, 100.0, 30.0, 5.0)
+            take_profit_pct = st.slider("止盈 y1%", 5.0, 100.0, 60.0, 5.0)
         use_stop = st.checkbox("启用止损 y2%", value=False)
         stop_loss_pct = (
             st.slider("止损 y2%", 5.0, 80.0, 20.0, 5.0)
@@ -167,7 +167,6 @@ def render_backtest_page() -> None:
         slippage_bps = st.number_input("滑点 bps", value=5.0, step=1.0)
         run_button_label = {
             "单次回测": "运行回测",
-            "参数批量对比": "运行参数批量对比",
             "自动寻优": "运行自动寻优",
         }[run_mode]
         run_clicked = st.button(run_button_label, type="primary", use_container_width=True)
@@ -311,8 +310,8 @@ def render_backtest_page() -> None:
         if result is not None:
             render_results(result, decomposition, saved_params)
             return
-    if active_mode in {"参数批量对比", "自动寻优"}:
-        render_sweep_results(active_mode)
+    if active_mode == "自动寻优":
+        render_sweep_results()
         return
 
     st.info("设置参数后点击运行回测。回测统一使用本地 DuckDB 数据。")
@@ -321,52 +320,7 @@ def render_backtest_page() -> None:
 def render_sweep_controls(run_mode: str) -> Dict[str, Any]:
     if run_mode == "单次回测":
         return {}
-    if run_mode == "自动寻优":
-        return render_optimization_controls()
-    with st.expander("批量参数设置", expanded=True):
-        st.caption(
-            "留空表示使用上方基础参数；多个值用逗号分隔。流动性阈值单位为万元。"
-        )
-        x_values_text = st.text_input(
-            "批量 x%",
-            value="30,40,50,60" if run_mode == "参数批量对比" else "30,40,50,60,70,80",
-            key=f"{run_mode}_x_values",
-        )
-        take_profit_text = st.text_input(
-            "批量止盈 y1%",
-            value="" if run_mode == "参数批量对比" else "10,20,30",
-            key=f"{run_mode}_take_profit_values",
-        )
-        stop_loss_text = st.text_input(
-            "批量止损 y2%",
-            value="" if run_mode == "参数批量对比" else "无,10,20",
-            help="可填“无”表示不启用止损。",
-            key=f"{run_mode}_stop_loss_values",
-        )
-        liquidity_text = st.text_input(
-            "批量成交额阈值（万元）",
-            value="" if run_mode == "参数批量对比" else "1000,3000,5000",
-            key=f"{run_mode}_liquidity_values",
-        )
-        date_scenarios_text = st.text_area(
-            "批量日期方案",
-            value="",
-            height=96,
-            help="每行一组：观察开始,观察结束,买入开始,买入结束,交易截止。",
-            key=f"{run_mode}_date_scenarios",
-        )
-        top_n = 20
-        if run_mode == "自动寻优":
-            top_n = st.number_input("Top N", min_value=1, max_value=100, value=20, step=1)
-        st.caption(f"单次最多运行 {MAX_SWEEP_COMBINATIONS} 组组合。")
-    return {
-        "x_values_text": x_values_text,
-        "take_profit_text": take_profit_text,
-        "stop_loss_text": stop_loss_text,
-        "liquidity_text": liquidity_text,
-        "date_scenarios_text": date_scenarios_text,
-        "top_n": int(top_n),
-    }
+    return render_optimization_controls()
 
 
 def render_optimization_controls() -> Dict[str, Any]:
@@ -383,7 +337,7 @@ def render_optimization_controls() -> Dict[str, Any]:
         rolling_end = _date_input(
             date_col2,
             "滚动结束边界",
-            date.today(),
+            date(2026, 1, 1),
             key="optimization_rolling_end",
         )
         span_col1, span_col2, span_col3 = st.columns(3)
@@ -399,7 +353,7 @@ def render_optimization_controls() -> Dict[str, Any]:
             "买入期跨度（年）",
             min_value=1,
             max_value=20,
-            value=2,
+            value=1,
             step=1,
             key="optimization_buy_years",
         )
@@ -414,11 +368,11 @@ def render_optimization_controls() -> Dict[str, Any]:
         x_mode, x_fixed, x_start, x_end, x_step = _optimization_value_control(
             "回撤触发 x%",
             "optimization_x",
+            5.0,
+            100.0,
             30.0,
-            95.0,
-            70.0,
-            40.0,
-            80.0,
+            20.0,
+            100.0,
             5.0,
         )
         take_mode, take_fixed, take_start, take_end, take_step = _optimization_value_control(
@@ -426,9 +380,9 @@ def render_optimization_controls() -> Dict[str, Any]:
             "optimization_take_profit",
             5.0,
             100.0,
+            60.0,
             20.0,
-            10.0,
-            40.0,
+            100.0,
             5.0,
         )
         stop_mode = st.radio(
@@ -619,44 +573,7 @@ def _build_sweep_params(
     base_params: BacktestParams,
     sweep_inputs: Dict[str, Any],
 ) -> list[BacktestParams]:
-    if sweep_inputs.get("optimization_grid"):
-        return _build_optimization_params(base_params, sweep_inputs)
-    x_values = parse_float_list(
-        str(sweep_inputs.get("x_values_text") or ""),
-        "批量 x%",
-        min_value=0,
-    )
-    take_profit_values = parse_float_list(
-        str(sweep_inputs.get("take_profit_text") or ""),
-        "批量止盈 y1%",
-        min_value=0,
-    )
-    stop_loss_values = parse_float_list(
-        str(sweep_inputs.get("stop_loss_text") or ""),
-        "批量止损 y2%",
-        min_value=0,
-        allow_none=True,
-    )
-    liquidity_values_wan = parse_float_list(
-        str(sweep_inputs.get("liquidity_text") or ""),
-        "批量成交额阈值",
-        min_value=0,
-    )
-    liquidity_values = [
-        None if value is None else float(value) * 10_000 for value in liquidity_values_wan
-    ]
-    date_scenarios = parse_date_scenarios(
-        str(sweep_inputs.get("date_scenarios_text") or "")
-    )
-    return build_parameter_grid(
-        base_params,
-        x_values=x_values,
-        take_profit_values=take_profit_values,
-        stop_loss_values=stop_loss_values,
-        liquidity_amount_yuan_values=liquidity_values,
-        date_scenarios=date_scenarios,
-        max_combinations=MAX_SWEEP_COMBINATIONS,
-    )
+    return _build_optimization_params(base_params, sweep_inputs)
 
 
 def _build_optimization_params(
@@ -720,37 +637,33 @@ def _build_optimization_params(
     )
 
 
-def render_sweep_results(mode: str) -> None:
+def render_sweep_results() -> None:
     summary = st.session_state.get("sweep_summary")
     results = st.session_state.get("sweep_results") or {}
     params_by_id = st.session_state.get("sweep_params") or {}
     if summary is None or summary.empty:
-        st.info("暂无批量结果。")
+        st.info("暂无寻优结果。")
         return
 
-    if mode == "自动寻优":
-        st.subheader("自动寻优排行")
-        annual_tab, capital_tab, all_tab = st.tabs(["按年化收益", "按最大资金收益", "全部组合"])
-        with annual_tab:
-            st.dataframe(
-                _format_sweep_summary(
-                    st.session_state.get("optimization_summary_by_annual", pd.DataFrame())
-                ),
-                use_container_width=True,
-                hide_index=True,
-            )
-        with capital_tab:
-            st.dataframe(
-                _format_sweep_summary(
-                    st.session_state.get("optimization_summary_by_capital", pd.DataFrame())
-                ),
-                use_container_width=True,
-                hide_index=True,
-            )
-        with all_tab:
-            st.dataframe(_format_sweep_summary(summary), use_container_width=True, hide_index=True)
-    else:
-        st.subheader("参数批量对比")
+    st.subheader("自动寻优排行")
+    annual_tab, capital_tab, all_tab = st.tabs(["按年化收益", "按最大资金收益", "全部组合"])
+    with annual_tab:
+        st.dataframe(
+            _format_sweep_summary(
+                st.session_state.get("optimization_summary_by_annual", pd.DataFrame())
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+    with capital_tab:
+        st.dataframe(
+            _format_sweep_summary(
+                st.session_state.get("optimization_summary_by_capital", pd.DataFrame())
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+    with all_tab:
         st.dataframe(_format_sweep_summary(summary), use_container_width=True, hide_index=True)
 
     run_options = [
@@ -770,6 +683,7 @@ def render_sweep_results(mode: str) -> None:
         return
 
     st.subheader("所选组合明细")
+    _render_sweep_index_comparison(selected_result, selected_params)
     render_results(
         selected_result,
         None,
@@ -777,6 +691,37 @@ def render_sweep_results(mode: str) -> None:
         sweep_summary=summary,
         sweep_results=results,
         sweep_params=params_by_id,
+    )
+
+
+def _render_sweep_index_comparison(result, params: BacktestParams) -> None:
+    strategy_annual = float(result.metrics.get("annualized_return", 0.0))
+    try:
+        report = benchmark_report(params.buy_start, params.trade_end, strategy_annual)
+    except Exception:
+        return
+    if report.empty:
+        return
+    st.caption(
+        f"年化收益 vs 指数年化涨幅（{_display_date(params.buy_start)} 至 {_display_date(params.trade_end)}）"
+    )
+    comp_rows = []
+    for _, row in report.iterrows():
+        idx_annual = float(row["年化涨幅"])
+        diff = strategy_annual - idx_annual
+        comp_rows.append(
+            {
+                "指数": str(row["基准"]),
+                "指数年化": _pct(idx_annual),
+                "策略年化": _pct(strategy_annual),
+                "差额": _pct(diff),
+                "跑赢": "是" if diff > 0 else "否",
+            }
+        )
+    st.dataframe(
+        pd.DataFrame(comp_rows),
+        use_container_width=True,
+        hide_index=True,
     )
 
 
@@ -855,7 +800,7 @@ def render_filter_controls() -> QualityThresholds:
             st,
             "最低 ROE%",
             "quality_min_roe",
-            value=5.0,
+            value=1.0,
             step=1.0,
         )
         use_min_revenue_yoy, min_revenue_yoy = _quality_threshold_control(
@@ -960,7 +905,7 @@ def render_results(
         "交易费用包含佣金、印花税和过户费；滑点已经体现在买入价和卖出/盯市价中。"
     )
 
-    result_tabs = st.tabs(["信号漏斗", "基准对比", "策略拆解", "交易明细", "复盘分析", "导出"])
+    result_tabs = st.tabs(["信号漏斗", "基准对比", "策略拆解", "交易明细", "复盘分析", "指数走势", "导出"])
     with result_tabs[0]:
         st.subheader("信号漏斗")
         funnel = result.funnel.copy()
@@ -984,6 +929,8 @@ def render_results(
     with result_tabs[4]:
         render_analysis(result)
     with result_tabs[5]:
+        render_index_trend(params)
+    with result_tabs[6]:
         render_exports(
             result,
             decomposition,
@@ -1140,6 +1087,78 @@ def render_analysis(result) -> None:
     )
 
 
+_MONTH_LABEL_EXPR = (
+    "replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace("
+    "replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace("
+    "datum.label, "
+    "'January','1月'),'February','2月'),'March','3月'),'April','4月'),"
+    "'May','5月'),'June','6月'),'July','7月'),'August','8月'),"
+    "'September','9月'),'October','10月'),'November','11月'),'December','12月'"
+    "), "
+    "'Jan','1月'),'Feb','2月'),'Mar','3月'),'Apr','4月'),"
+    "'May','5月'),'Jun','6月'),'Jul','7月'),'Aug','8月'),"
+    "'Sep','9月'),'Oct','10月'),'Nov','11月'),'Dec','12月'"
+    ")"
+)
+
+
+def _index_chart(df_index: pd.DataFrame, index_name: str) -> alt.Chart:
+    df_long = df_index.reset_index().melt(
+        id_vars="trade_date", var_name="指数", value_name="收盘价"
+    )
+    df_long = df_long.dropna(subset=["收盘价"])
+    return (
+        alt.Chart(df_long)
+        .mark_line()
+        .encode(
+            alt.X(
+                "trade_date:T",
+                axis=alt.Axis(title=None, labelExpr=_MONTH_LABEL_EXPR),
+            ),
+            alt.Y(
+                "收盘价:Q",
+                scale=alt.Scale(zero=True),
+                axis=alt.Axis(title="收盘点位"),
+            ),
+        )
+        .properties(height=280)
+        .interactive(bind_y=False)
+    )
+
+
+def render_index_trend(params: BacktestParams | None) -> None:
+    st.subheader("指数走势")
+    if params is None:
+        st.info("重新运行一次回测后，可以查看指数走势。")
+        return
+    start = params.observation_start
+    end = params.trade_end
+    st.caption(
+        f"观察期起始 {_display_date(start)} 至交易截止 {_display_date(end)}，使用真实历史收盘点位"
+    )
+    try:
+        df = index_daily_prices(start, end, normalize=False)
+    except Exception as exc:
+        st.warning(f"读取指数行情失败：{exc}")
+        return
+    if df.empty:
+        st.info("本地还没有可用指数行情。请到“数据管理”页点击“同步指数行情”。")
+        return
+
+    index_names = list(df.columns)
+    for i in range(0, len(index_names), 2):
+        col1, col2 = st.columns(2)
+        name_a = index_names[i]
+        chart_df_a = df[[name_a]].dropna()
+        col1.caption(name_a)
+        col1.altair_chart(_index_chart(chart_df_a, name_a), use_container_width=True)
+        if i + 1 < len(index_names):
+            name_b = index_names[i + 1]
+            chart_df_b = df[[name_b]].dropna()
+            col2.caption(name_b)
+            col2.altair_chart(_index_chart(chart_df_b, name_b), use_container_width=True)
+
+
 def render_exports(
     result,
     decomposition: Dict | None,
@@ -1175,6 +1194,39 @@ def render_exports(
     )
 
 
+def render_index_page() -> None:
+    st.subheader("指数行情一览")
+    col1, col2 = st.columns(2)
+    today = date.today()
+    default_start = date(2020, 1, 1)
+    index_start = _date_input(col1, "起始日期", default_start, key="index_view_start")
+    index_end = _date_input(col2, "结束日期", today, key="index_view_end")
+    start = _date_value(index_start)
+    end = _date_value(index_end)
+
+    try:
+        df = index_daily_prices(start, end, normalize=False)
+    except Exception as exc:
+        st.warning(f"读取指数行情失败：{exc}")
+        return
+    if df.empty:
+        st.info("本地还没有可用指数行情。请到“数据管理”页点击“同步指数行情”。")
+        return
+
+    index_names = list(df.columns)
+    for i in range(0, len(index_names), 2):
+        col1, col2 = st.columns(2)
+        name_a = index_names[i]
+        chart_df_a = df[[name_a]].dropna()
+        col1.caption(name_a)
+        col1.altair_chart(_index_chart(chart_df_a, name_a), use_container_width=True)
+        if i + 1 < len(index_names):
+            name_b = index_names[i + 1]
+            chart_df_b = df[[name_b]].dropna()
+            col2.caption(name_b)
+            col2.altair_chart(_index_chart(chart_df_b, name_b), use_container_width=True)
+
+
 def render_data_page() -> None:
     st.subheader("本地数据状态")
     try:
@@ -1184,7 +1236,7 @@ def render_data_page() -> None:
         if details.empty:
             st.info("还没有足够的本地时间序列数据生成年度下载状态矩阵。请先同步交易日历、日线或财务数据。")
         else:
-            st.caption("基础信息单独展示；下表仅统计按年份评估的时间型数据。日线数据和每日指标按开市日覆盖显示，行覆盖估算请看下方回测数据就绪检查。")
+            st.caption("基础信息单独展示；下表仅统计按年份评估的时间型数据。日线数据和每日指标按开市日覆盖显示。")
             display_matrix, status_matrix = _annual_status_matrices(details)
             st.dataframe(
                 _style_annual_status_matrix(display_matrix, status_matrix),
@@ -1204,8 +1256,6 @@ def render_data_page() -> None:
     sync_end = _date_value(end_date)
     if not get_tushare_token():
         st.warning("请先在设置页保存 Tushare token。")
-
-    render_data_readiness(sync_start, sync_end)
 
     pause_col1, pause_col2 = st.columns(2)
     if pause_col1.button("请求暂停同步", use_container_width=True):
@@ -1243,7 +1293,6 @@ def render_data_page() -> None:
     if c6.button("同步指数行情", use_container_width=True):
         _run_index_sync(sync_start, sync_end)
 
-    render_data_coverage(sync_start, sync_end)
 
     st.caption(
         "命令行同步：`.venv/bin/python scripts/sync_data.py --start 20100101 --end 20260515 --module all`"
@@ -1509,81 +1558,6 @@ def _run_index_sync(start_date: str, end_date: str) -> None:
     except Exception as exc:
         st.error(f"指数行情同步失败：{exc}")
 
-
-def render_data_coverage(start_date: str, end_date: str) -> None:
-    st.subheader("数据覆盖检查")
-    st.caption(f"检查范围：{_display_date(start_date)} 至 {_display_date(end_date)}")
-    try:
-        report = data_coverage_report(start_date, end_date)
-    except Exception as exc:
-        st.warning(f"读取数据覆盖情况失败：{exc}")
-        return
-
-    summary = report["summary"]
-    if not summary.empty:
-        st.dataframe(summary, use_container_width=True, hide_index=True)
-
-    missing_dates = report["missing_dates"]
-    incomplete_dates = report["incomplete_dates"]
-    if missing_dates.empty and incomplete_dates.empty:
-        st.success("当前检查范围内暂未发现缺失开市日或明显不完整日期。")
-    else:
-        col1, col2 = st.columns(2)
-        with col1:
-            if missing_dates.empty:
-                st.success("没有发现完全缺失的开市日。")
-            else:
-                st.warning(f"发现 {len(missing_dates)} 条缺失开市日记录。")
-                st.dataframe(
-                    missing_dates.head(200), use_container_width=True, hide_index=True
-                )
-        with col2:
-            if incomplete_dates.empty:
-                st.success("没有发现明显不完整的日期。")
-            else:
-                st.warning(f"发现 {len(incomplete_dates)} 条疑似不完整日期记录。")
-                st.dataframe(
-                    incomplete_dates.head(200),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-    latest_logs = report["latest_logs"]
-    if not latest_logs.empty:
-        with st.expander("最近同步记录", expanded=False):
-            latest_logs = latest_logs.copy()
-            if "module" in latest_logs.columns:
-                latest_logs["module"] = latest_logs["module"].map(table_label)
-            latest_logs = rename_columns(latest_logs, STATUS_COLUMN_LABELS)
-            st.dataframe(latest_logs, use_container_width=True, hide_index=True)
-
-
-def render_data_readiness(start_date: str, end_date: str) -> None:
-    st.subheader("回测数据就绪检查")
-    st.caption(f"检查范围：{_display_date(start_date)} 至 {_display_date(end_date)}")
-    try:
-        report = backtest_readiness_report(start_date, end_date)
-    except Exception as exc:
-        st.warning(f"读取回测数据就绪情况失败：{exc}")
-        return
-
-    overall_status = report["overall_status"]
-    overall_message = report["overall_message"]
-    if overall_status == "可回测":
-        st.success(overall_message)
-    elif overall_status == "需补齐":
-        st.warning(overall_message)
-    else:
-        st.info(overall_message)
-
-    required = report["required"]
-    if not required.empty:
-        st.dataframe(required, use_container_width=True, hide_index=True)
-
-    optional = report["optional"]
-    if not optional.empty:
-        with st.expander("可选财务表同步状态", expanded=False):
-            st.dataframe(optional, use_container_width=True, hide_index=True)
 
 
 def _render_stock_basic_status(summary: Dict[str, Any]) -> None:

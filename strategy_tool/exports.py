@@ -4,6 +4,8 @@ from io import BytesIO
 from typing import Dict, Mapping, Optional
 
 import pandas as pd
+from openpyxl.chart import LineChart, Reference
+from openpyxl.utils import get_column_letter
 
 from .display import (
     EQUITY_COLUMN_LABELS,
@@ -14,7 +16,7 @@ from .display import (
     rename_columns,
 )
 from .models import BacktestResult
-from .storage import benchmark_report
+from .storage import benchmark_report, index_daily_prices
 
 
 SWEEP_SUMMARY_COLUMN_LABELS = {
@@ -58,6 +60,34 @@ def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
     return df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
 
 
+def _write_index_chart_sheet(writer, raw_prices: pd.DataFrame) -> None:
+    """将指数原始收盘价写入工作表并叠加折线图。"""
+    sheet_name = "指数走势"
+    raw_prices.to_excel(writer, sheet_name)
+    ws = writer.sheets[sheet_name]
+    num_rows = len(raw_prices) + 1
+    num_cols = len(raw_prices.columns) + 1
+
+    chart = LineChart()
+    chart.title = "指数走势"
+    chart.y_axis.title = "收盘点位"
+    chart.x_axis.title = "日期"
+    chart.style = 2
+    chart.height = 15
+    chart.width = 25
+
+    data_ref = Reference(ws, min_col=2, max_col=num_cols, min_row=1, max_row=num_rows)
+    cats_ref = Reference(ws, min_col=1, max_col=1, min_row=2, max_row=num_rows)
+    chart.add_data(data_ref, titles_from_data=True)
+    chart.set_categories(cats_ref)
+
+    for s in chart.series:
+        s.graphicalProperties.line.width = 25000
+
+    chart_col = get_column_letter(num_cols + 2)
+    ws.add_chart(chart, f"{chart_col}1")
+
+
 def build_excel_report(
     result: BacktestResult,
     decomposition: Optional[Dict[str, BacktestResult]] = None,
@@ -87,6 +117,16 @@ def build_excel_report(
                 float(result.metrics.get("max_capital_return", 0.0)),
             )
             benchmark.to_excel(writer, "基准对比", index=False)
+            try:
+                raw_prices = index_daily_prices(
+                    params.observation_start,
+                    params.trade_end,
+                    normalize=False,
+                )
+                if not raw_prices.empty:
+                    _write_index_chart_sheet(writer, raw_prices)
+            except Exception:
+                pass
         if decomposition:
             rows = [
                 {"层级": item.layer_label, **metrics_to_chinese(item.metrics)}
@@ -136,6 +176,17 @@ def build_sweep_excel_report(
                 "全部基准对比",
                 index=False,
             )
+        if selected_params is not None:
+            try:
+                raw_prices = index_daily_prices(
+                    selected_params.observation_start,
+                    selected_params.trade_end,
+                    normalize=False,
+                )
+                if not raw_prices.empty:
+                    _write_index_chart_sheet(writer, raw_prices)
+            except Exception:
+                pass
     return output.getvalue()
 
 

@@ -2092,6 +2092,47 @@ def benchmark_report(
     return pd.DataFrame(rows, columns=columns)
 
 
+def index_daily_prices(
+    start_date: str,
+    end_date: str,
+    indexes: Optional[Dict[str, str]] = None,
+    normalize: bool = True,
+) -> pd.DataFrame:
+    """返回各指数每日收盘价 DataFrame（行=日期，列=指数中文名）。normalize=True 时归一化起点为 1。"""
+    init_db()
+    index_map = indexes or BENCHMARK_INDEXES
+    if not table_exists("index_prices"):
+        return pd.DataFrame(columns=list(index_map.values()))
+    frames = []
+    with _duckdb() as con:
+        for code, label in index_map.items():
+            data = con.execute(
+                """
+                SELECT CAST(trade_date AS VARCHAR) AS trade_date,
+                       CAST(close AS DOUBLE) AS close
+                FROM index_prices
+                WHERE ts_code = ?
+                  AND trade_date >= ?
+                  AND trade_date <= ?
+                  AND close IS NOT NULL
+                ORDER BY trade_date
+                """,
+                [code, start_date, end_date],
+            ).fetchdf()
+            if data.empty:
+                continue
+            data["trade_date"] = pd.to_datetime(data["trade_date"], format="%Y%m%d", errors="coerce")
+            data = data.set_index("trade_date")
+            if normalize:
+                data[label] = data["close"] / data["close"].iloc[0]
+            else:
+                data[label] = data["close"]
+            frames.append(data[[label]])
+    if not frames:
+        return pd.DataFrame(columns=list(index_map.values()))
+    return pd.concat(frames, axis=1).sort_index()
+
+
 def index_period_report(
     start_date: str,
     end_date: str,
