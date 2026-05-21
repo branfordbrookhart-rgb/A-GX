@@ -141,6 +141,38 @@ def test_load_bundle_skips_unused_financial_tables_by_default(tmp_path, monkeypa
     assert bundle.cashflow.empty
 
 
+def test_load_bundle_does_not_attach_global_latest_adj_factor(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    prices = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20240102",
+                "close": 10.0,
+                "adj_factor": 2.0,
+            },
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20240131",
+                "close": 9.0,
+                "adj_factor": 2.0,
+            },
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": "20240229",
+                "close": 8.0,
+                "adj_factor": 4.0,
+            },
+        ]
+    )
+    storage.upsert_table("prices", prices, ["ts_code", "trade_date"])
+
+    bundle = storage.load_bundle("20240101", "20240131")
+
+    assert bundle.prices["trade_date"].tolist() == ["20240102", "20240131"]
+    assert "latest_adj_factor" not in bundle.prices.columns
+
+
 def test_missing_sync_intervals_merges_successful_ranges(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
     storage.record_sync_progress("income", "000001.SZ", "20240101", "20240131", 2)

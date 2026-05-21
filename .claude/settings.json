@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "onSessionStart": [
+      {
+        "command": "cat ${CLAUDE_PROJECT_DIR}/cuican.md",
+        "matcher": "always"
+      }
+    ]
+  }
+}

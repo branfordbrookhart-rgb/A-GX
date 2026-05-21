@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+import warnings
 from typing import Dict, Mapping, Optional
 
 import pandas as pd
@@ -117,16 +118,12 @@ def build_excel_report(
                 float(result.metrics.get("max_capital_return", 0.0)),
             )
             benchmark.to_excel(writer, "基准对比", index=False)
-            try:
-                raw_prices = index_daily_prices(
-                    params.observation_start,
-                    params.trade_end,
-                    normalize=False,
-                )
-                if not raw_prices.empty:
-                    _write_index_chart_sheet(writer, raw_prices)
-            except Exception:
-                pass
+            _safe_write_index_chart_sheet(
+                writer,
+                params.observation_start,
+                params.trade_end,
+                "单次回测报告",
+            )
         if decomposition:
             rows = [
                 {"层级": item.layer_label, **metrics_to_chinese(item.metrics)}
@@ -177,17 +174,26 @@ def build_sweep_excel_report(
                 index=False,
             )
         if selected_params is not None:
-            try:
-                raw_prices = index_daily_prices(
-                    selected_params.observation_start,
-                    selected_params.trade_end,
-                    normalize=False,
-                )
-                if not raw_prices.empty:
-                    _write_index_chart_sheet(writer, raw_prices)
-            except Exception:
-                pass
+            _safe_write_index_chart_sheet(
+                writer,
+                selected_params.observation_start,
+                selected_params.trade_end,
+                "参数寻优报告",
+            )
     return output.getvalue()
+
+
+def _safe_write_index_chart_sheet(writer, start_date: str, end_date: str, context: str) -> None:
+    try:
+        raw_prices = index_daily_prices(start_date, end_date, normalize=False)
+        if not raw_prices.empty:
+            _write_index_chart_sheet(writer, raw_prices)
+    except Exception as exc:
+        warnings.warn(
+            f"{context}生成指数走势工作表失败：{exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def _format_sweep_summary_for_excel(summary: pd.DataFrame) -> pd.DataFrame:

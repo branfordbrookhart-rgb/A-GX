@@ -9,50 +9,8 @@ from strategy_tool.parameter_sweep import (
     build_parameter_grid,
     build_range_values,
     build_rolling_date_scenarios,
-    parse_date_scenarios,
-    parse_float_list,
     rank_summary,
 )
-
-
-def test_parse_float_list_dedupes_and_accepts_none_token():
-    result = parse_float_list("30, 40, 30, 无", "止损", allow_none=True)
-
-    assert result == [30.0, 40.0, None]
-
-
-def test_parse_float_list_rejects_invalid_value():
-    with pytest.raises(ParameterSweepError, match="无法识别"):
-        parse_float_list("30,bad", "x")
-
-
-def test_parse_date_scenarios_normalizes_lines():
-    result = parse_date_scenarios(
-        "2023-01-01,2023-03-31,2023-04-01,2023-05-31,2023-06-30\n"
-        "2024/01/01,2024/03/31,2024/04/01,2024/05/31,2024/06/30"
-    )
-
-    assert result == [
-        {
-            "observation_start": "20230101",
-            "observation_end": "20230331",
-            "buy_start": "20230401",
-            "buy_end": "20230531",
-            "trade_end": "20230630",
-        },
-        {
-            "observation_start": "20240101",
-            "observation_end": "20240331",
-            "buy_start": "20240401",
-            "buy_end": "20240531",
-            "trade_end": "20240630",
-        },
-    ]
-
-
-def test_parse_date_scenarios_rejects_bad_column_count():
-    with pytest.raises(ParameterSweepError, match="需要 5 个日期"):
-        parse_date_scenarios("2023-01-01,2023-03-31")
 
 
 def test_build_parameter_grid_uses_base_when_lists_are_empty():

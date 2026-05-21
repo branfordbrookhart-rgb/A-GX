@@ -17,67 +17,6 @@ class ParameterSweepError(ValueError):
     """Raised when a parameter sweep configuration is invalid."""
 
 
-def parse_float_list(
-    text: str,
-    field_name: str,
-    *,
-    min_value: Optional[float] = None,
-    allow_none: bool = False,
-) -> list[Optional[float]]:
-    if not text or not text.strip():
-        return []
-    values: list[Optional[float]] = []
-    seen: set[Optional[float]] = set()
-    for raw in text.replace("，", ",").split(","):
-        item = raw.strip()
-        if not item:
-            continue
-        if allow_none and item.lower() in {"none", "null", "nan", "空", "无", "不止损"}:
-            value = None
-        else:
-            try:
-                value = float(item)
-            except ValueError as exc:
-                raise ParameterSweepError(f"{field_name} 包含无法识别的数值：{item}") from exc
-            if min_value is not None and value < min_value:
-                raise ParameterSweepError(f"{field_name} 不能小于 {min_value:g}：{item}")
-        if value not in seen:
-            values.append(value)
-            seen.add(value)
-    return values
-
-
-def parse_date_scenarios(text: str) -> list[dict[str, str]]:
-    if not text or not text.strip():
-        return []
-    scenarios: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str, str, str]] = set()
-    for line_number, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = [part.strip() for part in line.replace("，", ",").split(",")]
-        if len(parts) != 5:
-            raise ParameterSweepError(
-                f"日期方案第 {line_number} 行需要 5 个日期：观察开始,观察结束,买入开始,买入结束,交易截止"
-            )
-        values = tuple(_normalize_date(part, f"日期方案第 {line_number} 行") for part in parts)
-        _validate_date_scenario(values, line_number)
-        if values in seen:
-            continue
-        seen.add(values)
-        scenarios.append(
-            {
-                "observation_start": values[0],
-                "observation_end": values[1],
-                "buy_start": values[2],
-                "buy_end": values[3],
-                "trade_end": values[4],
-            }
-        )
-    return scenarios
-
-
 def build_range_values(
     start: float,
     end: float,
@@ -311,23 +250,6 @@ def _positive_int(value: int, field_name: str) -> int:
 
 def _add_years(value: pd.Timestamp, years: int) -> pd.Timestamp:
     return pd.Timestamp(value + pd.DateOffset(years=int(years))).normalize()
-
-
-def _normalize_date(value: str, field_name: str) -> str:
-    parsed = pd.to_datetime(value, errors="coerce")
-    if pd.isna(parsed):
-        raise ParameterSweepError(f"{field_name} 包含无法识别的日期：{value}")
-    return parsed.strftime("%Y%m%d")
-
-
-def _validate_date_scenario(values: tuple[str, str, str, str, str], line_number: int) -> None:
-    obs_start, obs_end, buy_start, buy_end, trade_end = values
-    if obs_start > obs_end:
-        raise ParameterSweepError(f"日期方案第 {line_number} 行观察期开始晚于观察期结束。")
-    if buy_start > buy_end:
-        raise ParameterSweepError(f"日期方案第 {line_number} 行买入期开始晚于买入期结束。")
-    if buy_end > trade_end:
-        raise ParameterSweepError(f"日期方案第 {line_number} 行买入期结束晚于交易截止日。")
 
 
 def _params_key(params: BacktestParams) -> tuple:

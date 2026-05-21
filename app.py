@@ -36,7 +36,6 @@ from strategy_tool.exports import (
 from strategy_tool.models import BacktestParams, CostModel, QualityThresholds
 from strategy_tool.parameter_sweep import (
     MAX_SWEEP_COMBINATIONS,
-    ParameterSweepError,
     build_parameter_grid,
     build_range_values,
     build_rolling_date_scenarios,
@@ -149,8 +148,9 @@ def render_backtest_page() -> None:
                 value=False,
                 help="主回测始终按完整策略运行；勾选后会额外计算价格、流动性、质量等分层结果。",
             )
-        sweep_inputs = render_sweep_controls(run_mode)
+        sweep_inputs = {}
         if run_mode == "自动寻优":
+            sweep_inputs = render_optimization_controls()
             observation_start = sweep_inputs.get("rolling_start", _date_value(year_start))
             observation_end = sweep_inputs.get("rolling_end", _date_value(year_start))
             buy_start = observation_start
@@ -263,7 +263,7 @@ def render_backtest_page() -> None:
                 st.session_state["single_params"] = params
                 st.session_state["active_backtest_mode"] = run_mode
             else:
-                params_list = _build_sweep_params(params, sweep_inputs)
+                params_list = _build_optimization_params(params, sweep_inputs)
                 start, end = sweep_date_range(params_list)
                 bundle = load_bundle(start, end)
                 summary, results = run_parameter_sweep(
@@ -276,7 +276,7 @@ def render_backtest_page() -> None:
                 params_by_id = {
                     index: item for index, item in enumerate(params_list, start=1)
                 }
-                progress_bar.progress(1.0, text="批量回测完成")
+                progress_bar.progress(1.0, text="寻优完成")
                 st.session_state["sweep_summary"] = summary
                 st.session_state["sweep_results"] = results
                 st.session_state["sweep_params"] = params_by_id
@@ -315,12 +315,6 @@ def render_backtest_page() -> None:
         return
 
     st.info("设置参数后点击运行回测。回测统一使用本地 DuckDB 数据。")
-
-
-def render_sweep_controls(run_mode: str) -> Dict[str, Any]:
-    if run_mode == "单次回测":
-        return {}
-    return render_optimization_controls()
 
 
 def render_optimization_controls() -> Dict[str, Any]:
@@ -567,13 +561,6 @@ def _range_control(
             key=f"{key_prefix}_step",
         )
     return mode, float(start), float(end), float(step)
-
-
-def _build_sweep_params(
-    base_params: BacktestParams,
-    sweep_inputs: Dict[str, Any],
-) -> list[BacktestParams]:
-    return _build_optimization_params(base_params, sweep_inputs)
 
 
 def _build_optimization_params(

@@ -231,23 +231,7 @@ def _prepare_price_frame(prices: pd.DataFrame, params: BacktestParams) -> pd.Dat
     df["trade_date"] = trade_dates.loc[mask].values
     df = df.reset_index(drop=True)
 
-    if "adj_factor" in df.columns and df["adj_factor"].notna().any():
-        anchor_source = df[df["trade_date"] <= end_date].dropna(subset=["adj_factor"])
-        if anchor_source.empty:
-            anchor = pd.DataFrame(columns=["ts_code", "anchor_adj_factor"])
-        else:
-            anchor_idx = anchor_source.groupby("ts_code")["trade_date"].idxmax()
-            anchor = anchor_source.loc[anchor_idx, ["ts_code", "adj_factor"]].rename(
-                columns={"adj_factor": "anchor_adj_factor"}
-            )
-        df = df.merge(anchor, on="ts_code", how="left")
-        df["adj_ratio"] = df["adj_factor"] / df["anchor_adj_factor"]
-    else:
-        df["adj_ratio"] = 1.0
-
-    for col in ("open", "high", "low", "close", "pre_close", "up_limit", "down_limit"):
-        if col in df.columns:
-            df[f"{col}_adj"] = df[col] * df["adj_ratio"].fillna(1.0)
+    _apply_tushare_qfq_adjustment(df)
 
     if "amount" in df.columns:
         if params.amount_unit == "thousand_yuan":
@@ -258,6 +242,34 @@ def _prepare_price_frame(prices: pd.DataFrame, params: BacktestParams) -> pd.Dat
         df["amount_yuan"] = pd.NA
 
     return df
+
+
+def _apply_tushare_qfq_adjustment(prices: pd.DataFrame) -> None:
+    price_cols = [
+        col
+        for col in ("open", "high", "low", "close", "pre_close", "up_limit", "down_limit")
+        if col in prices.columns
+    ]
+    if not price_cols:
+        return
+
+    prices["adj_ratio"] = 1.0
+    if "adj_factor" in prices.columns and prices["adj_factor"].notna().any():
+        for _, row_index in prices.groupby("ts_code", sort=False).groups.items():
+            ordered = prices.loc[row_index].sort_values("trade_date", ascending=False).index
+            factors = pd.to_numeric(prices.loc[ordered, "adj_factor"], errors="coerce").bfill()
+            valid_factors = factors.dropna()
+            if valid_factors.empty:
+                continue
+            anchor_factor = valid_factors.iloc[0]
+            if anchor_factor == 0:
+                continue
+            prices.loc[ordered, "adj_ratio"] = (factors / anchor_factor).fillna(1.0).values
+
+    for col in price_cols:
+        prices[f"{col}_adj"] = (
+            pd.to_numeric(prices[col], errors="coerce") * prices["adj_ratio"].fillna(1.0)
+        )
 
 
 def _date_text_series(series: pd.Series) -> pd.Series:

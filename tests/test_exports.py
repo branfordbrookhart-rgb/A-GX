@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 
 import pandas as pd
+import pytest
 from openpyxl import load_workbook
 
 from strategy_tool import storage
@@ -49,6 +50,20 @@ def test_excel_report_includes_benchmark_sheet(tmp_path, monkeypatch):
     assert rows[1][1] == "000300.SH"
     assert round(rows[1][6], 4) == 0.2
     assert round(rows[1][9], 4) == 0.05
+
+
+def test_excel_report_warns_when_index_chart_generation_fails(monkeypatch):
+    def raise_boom(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(exports, "index_daily_prices", raise_boom)
+    result = _result("000001.SZ", 0.15)
+    params = _params("20240101")
+
+    with pytest.warns(RuntimeWarning, match="生成指数走势工作表失败"):
+        workbook = load_workbook(BytesIO(build_excel_report(result, params=params)))
+
+    assert "基准对比" in workbook.sheetnames
 
 
 def test_sweep_excel_report_exports_all_combination_details(monkeypatch):

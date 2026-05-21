@@ -3,7 +3,7 @@ import unittest
 import pandas as pd
 
 from strategy_tool import BacktestParams, CostModel, QualityThresholds, run_backtest, run_decomposition
-from strategy_tool.backtest import _latest_records_by_signal
+from strategy_tool.backtest import _latest_records_by_signal, _prepare_price_frame
 from strategy_tool.models import DataBundle
 
 
@@ -484,6 +484,133 @@ class BacktestRulesTest(unittest.TestCase):
         )
         result = run_decomposition(bundle, params)
         self.assertEqual(set(result.keys()), {"price", "liquidity", "quality", "full"})
+
+    def test_tushare_qfq_uses_trade_end_adj_factor_not_database_latest_anchor(self):
+        prices = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "trade_date": "20230102",
+                    "open": 100.0,
+                    "high": 100.0,
+                    "low": 100.0,
+                    "close": 100.0,
+                    "pre_close": 100.0,
+                    "amount": 10000.0,
+                    "adj_factor": 2.0,
+                    "latest_adj_factor": 4.0,
+                    "up_limit": 110.0,
+                    "down_limit": 90.0,
+                },
+                {
+                    "ts_code": "000001.SZ",
+                    "trade_date": "20230103",
+                    "open": 70.0,
+                    "high": 70.0,
+                    "low": 70.0,
+                    "close": 70.0,
+                    "pre_close": 100.0,
+                    "amount": 10000.0,
+                    "adj_factor": 2.0,
+                    "latest_adj_factor": 4.0,
+                    "up_limit": 77.0,
+                    "down_limit": 60.0,
+                },
+                {
+                    "ts_code": "000001.SZ",
+                    "trade_date": "20230104",
+                    "open": 80.0,
+                    "high": 80.0,
+                    "low": 80.0,
+                    "close": 80.0,
+                    "pre_close": 70.0,
+                    "amount": 10000.0,
+                    "adj_factor": 2.0,
+                    "latest_adj_factor": 4.0,
+                    "up_limit": 88.0,
+                    "down_limit": 72.0,
+                },
+            ]
+        )
+        stock_basic = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "name": "样本股份",
+                    "industry": "软件服务",
+                    "market": "主板",
+                    "list_date": "20000101",
+                    "list_status": "L",
+                }
+            ]
+        )
+        bundle = DataBundle(
+            prices=prices,
+            stock_basic=stock_basic,
+            daily_basic=pd.DataFrame(),
+            fina_indicator=pd.DataFrame(),
+            income=pd.DataFrame(),
+            balancesheet=pd.DataFrame(),
+            cashflow=pd.DataFrame(),
+        )
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230102",
+            buy_start="20230103",
+            buy_end="20230103",
+            trade_end="20230104",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            use_liquidity_filter=False,
+            use_quality_filter=False,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["observation_high"], 100.0)
+        self.assertEqual(result.trades.iloc[0]["buy_price"], 70.0)
+
+    def test_tushare_qfq_uses_adj_factor_ratio(self):
+        prices = pd.DataFrame(
+            [
+                {
+                    "ts_code": "688399.SH",
+                    "trade_date": "20200713",
+                    "open": 448.0,
+                    "high": 476.76,
+                    "low": 415.57,
+                    "close": 469.0,
+                    "pre_close": 414.5,
+                    "amount": 1.0,
+                    "adj_factor": 1.007,
+                },
+                {
+                    "ts_code": "688399.SH",
+                    "trade_date": "20201231",
+                    "open": 190.2,
+                    "high": 197.0,
+                    "low": 188.5,
+                    "close": 192.34,
+                    "pre_close": 190.82,
+                    "amount": 1.0,
+                    "adj_factor": 1.0129,
+                },
+            ]
+        )
+        params = BacktestParams(
+            observation_start="20190101",
+            observation_end="20210101",
+            buy_start="20210104",
+            buy_end="20210104",
+            trade_end="20210104",
+        )
+
+        prepared = _prepare_price_frame(prices, params)
+
+        row = prepared[prepared["trade_date"] == "20200713"].iloc[0]
+        self.assertAlmostEqual(row["close_adj"], 466.2681, places=4)
 
 
 def _single_stock_path(closes):

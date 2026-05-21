@@ -37,3 +37,4 @@ dist/
 # Editor state
 .vscode/
 .idea/
+.claude/settings.local.json
