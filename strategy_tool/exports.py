@@ -32,6 +32,10 @@ SWEEP_SUMMARY_COLUMN_LABELS = {
     "take_profit_pct": "止盈%",
     "stop_loss_pct": "止损%",
     "liquidity_amount_yuan": "成交额阈值(元)",
+    "buy_ma_window": "均线确认",
+    "use_sell_confirmation": "卖出确认",
+    "sell_confirmation_ma_window": "卖出确认MA",
+    "sell_confirmation_pullback_pct": "卖出回落%",
     "trade_count": "交易数",
     "total_pnl": "总净收益",
     "max_capital_used": "最大资金占用",
@@ -54,6 +58,10 @@ SWEEP_CONTEXT_COLUMNS = [
     "止盈%",
     "止损%",
     "成交额阈值(元)",
+    "均线确认",
+    "卖出确认",
+    "卖出确认MA",
+    "卖出回落%",
 ]
 
 
@@ -207,6 +215,12 @@ def _format_sweep_summary_for_excel(summary: pd.DataFrame) -> pd.DataFrame:
         display["止损%"] = display["止损%"].map(
             lambda value: "无" if value is None or pd.isna(value) else value
         )
+    if "均线确认" in display.columns:
+        display["均线确认"] = display["均线确认"].map(_ma_window_label)
+    if "卖出确认" in display.columns:
+        display["卖出确认"] = display["卖出确认"].map(_sell_confirmation_label)
+    if "卖出确认MA" in display.columns:
+        display["卖出确认MA"] = display["卖出确认MA"].map(_sell_confirmation_ma_label)
     return display
 
 
@@ -258,6 +272,8 @@ def _with_context_columns(run_id: int, params, detail: pd.DataFrame) -> pd.DataF
         return pd.DataFrame([context])
     detail = detail.copy().reset_index(drop=True)
     for column, value in reversed(list(context.items())):
+        if column in detail.columns:
+            continue
         detail.insert(0, column, value)
     return detail
 
@@ -275,4 +291,26 @@ def _params_context(run_id: int, params) -> dict[str, object]:
         "止盈%": params.take_profit_pct,
         "止损%": "无" if params.stop_loss_pct is None else params.stop_loss_pct,
         "成交额阈值(元)": params.liquidity_amount_yuan,
+        "均线确认": _ma_window_label(getattr(params, "buy_ma_window", None)),
+        "卖出确认": _sell_confirmation_label(getattr(params, "use_sell_confirmation", False)),
+        "卖出确认MA": _sell_confirmation_ma_label(
+            getattr(params, "sell_confirmation_ma_window", None)
+        ),
+        "卖出回落%": getattr(params, "sell_confirmation_pullback_pct", None),
     }
+
+
+def _ma_window_label(value: object) -> str:
+    if value is None or pd.isna(value):
+        return "关闭"
+    return f"MA{int(value)}"
+
+
+def _sell_confirmation_label(value: object) -> str:
+    return "开启" if bool(value) else "关闭"
+
+
+def _sell_confirmation_ma_label(value: object) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    return f"MA{int(value)}"

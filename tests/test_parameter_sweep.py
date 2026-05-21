@@ -6,6 +6,7 @@ import pytest
 from strategy_tool.models import BacktestParams, BacktestResult
 from strategy_tool.parameter_sweep import (
     ParameterSweepError,
+    _params_key,
     build_parameter_grid,
     build_range_values,
     build_rolling_date_scenarios,
@@ -29,6 +30,7 @@ def test_build_parameter_grid_builds_cartesian_product():
         take_profit_values=[10.0],
         stop_loss_values=[None, 20.0],
         liquidity_amount_yuan_values=[10_000_000.0],
+        buy_ma_window_values=[None, 5],
         date_scenarios=[
             {
                 "observation_start": "20230101",
@@ -47,10 +49,55 @@ def test_build_parameter_grid_builds_cartesian_product():
         ],
     )
 
-    assert len(result) == 8
+    assert len(result) == 16
     assert {item.x_pct for item in result} == {30.0, 40.0}
     assert {item.stop_loss_pct for item in result} == {None, 20.0}
+    assert {item.buy_ma_window for item in result} == {None, 5}
     assert {item.trade_end for item in result} == {"20230630", "20240630"}
+
+
+def test_build_parameter_grid_keeps_different_ma_windows_distinct():
+    base = _base_params()
+
+    result = build_parameter_grid(base, buy_ma_window_values=[None, 5, 10])
+
+    assert [item.buy_ma_window for item in result] == [None, 5, 10]
+
+
+def test_build_parameter_grid_keeps_different_sell_confirmation_settings_distinct():
+    enabled = _base_params()
+    disabled = BacktestParams(
+        observation_start=enabled.observation_start,
+        observation_end=enabled.observation_end,
+        buy_start=enabled.buy_start,
+        buy_end=enabled.buy_end,
+        trade_end=enabled.trade_end,
+        x_pct=enabled.x_pct,
+        take_profit_pct=enabled.take_profit_pct,
+        stop_loss_pct=enabled.stop_loss_pct,
+        liquidity_amount_yuan=enabled.liquidity_amount_yuan,
+        use_sell_confirmation=False,
+        sell_confirmation_ma_window=10,
+        sell_confirmation_pullback_pct=10,
+    )
+    enabled = BacktestParams(
+        observation_start=enabled.observation_start,
+        observation_end=enabled.observation_end,
+        buy_start=enabled.buy_start,
+        buy_end=enabled.buy_end,
+        trade_end=enabled.trade_end,
+        x_pct=enabled.x_pct,
+        take_profit_pct=enabled.take_profit_pct,
+        stop_loss_pct=enabled.stop_loss_pct,
+        liquidity_amount_yuan=enabled.liquidity_amount_yuan,
+        use_sell_confirmation=True,
+        sell_confirmation_ma_window=10,
+        sell_confirmation_pullback_pct=10,
+    )
+
+    assert disabled != enabled
+    assert _params_key(disabled) != _params_key(enabled)
+    assert len({disabled, enabled}) == 2
 
 
 def test_build_parameter_grid_rejects_too_many_combinations():
@@ -61,6 +108,7 @@ def test_build_parameter_grid_rejects_too_many_combinations():
             take_profit_values=[1, 2, 3],
             stop_loss_values=[1, 2, 3],
             liquidity_amount_yuan_values=[1, 2, 3],
+            buy_ma_window_values=[None, 5],
             date_scenarios=[
                 {
                     "observation_start": "20230101",

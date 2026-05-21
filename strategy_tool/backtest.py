@@ -330,9 +330,6 @@ def _build_basic_universe(
             df.loc[failed, "_basic_reject_reason"] = reason
         active = active & ~failed
 
-    available_codes = set(prices["ts_code"].dropna().unique().tolist())
-    reject(~df["ts_code"].isin(available_codes), "本地行情数据缺失")
-
     if "list_status" in df.columns:
         reject(~df["list_status"].fillna("L").eq("L"), "不是正常上市状态")
     if params.exclude_bj:
@@ -345,6 +342,9 @@ def _build_basic_universe(
     list_dates = pd.to_datetime(df["list_date"], format="%Y%m%d", errors="coerce")
     age_days = (buy_start - list_dates).dt.days
     reject(age_days.fillna(params.min_listing_days + 1) < params.min_listing_days, f"上市不足 {params.min_listing_days} 天")
+
+    available_codes = set(prices["ts_code"].dropna().unique().tolist())
+    reject(~df["ts_code"].isin(available_codes), "本地行情数据缺失")
 
     accepted = df[active]
     rejected = df[~active].copy()
@@ -389,6 +389,7 @@ def _build_price_signals(
 ) -> pd.DataFrame:
     if obs_high.empty:
         return pd.DataFrame()
+    ma_window = _normalize_buy_ma_window(params.buy_ma_window)
     buy = prices[
         prices["trade_date"].between(_date_str(params.buy_start), _date_str(params.buy_end))
     ].copy()
@@ -398,17 +399,31 @@ def _build_price_signals(
     if buy.empty:
         return pd.DataFrame()
 
-    buy = (
+    first_touch = (
         buy.sort_values(["ts_code", "trade_date"])
         .groupby("ts_code")
         .head(1)
         .reset_index(drop=True)
     )
-    buy["signal_date"] = buy["trade_date"]
-    buy["buy_price"] = buy[["open_adj", "trigger_price"]].min(axis=1)
+    first_touch["first_touch_date"] = first_touch["trade_date"]
+
+    if ma_window is None:
+        result_source = first_touch.copy()
+        result_source["signal_date"] = result_source["first_touch_date"]
+        result_source["buy_price"] = result_source[["open_adj", "trigger_price"]].min(axis=1)
+        result_source["ma_pass"] = True
+        result_source["buy_ma_window"] = pd.NA
+        result_source["buy_ma_value"] = pd.NA
+    else:
+        result_source = _apply_ma_confirmation(prices, first_touch, params, ma_window)
+
     keep_cols = [
         "ts_code",
         "signal_date",
+        "first_touch_date",
+        "ma_pass",
+        "buy_ma_window",
+        "buy_ma_value",
         "observation_high",
         "observation_high_date",
         "trigger_price",
@@ -420,13 +435,116 @@ def _build_price_signals(
         "down_limit_adj",
         "amount_yuan",
     ]
-    cols = [col for col in keep_cols if col in buy.columns]
-    result = buy[cols].copy()
+    cols = [col for col in keep_cols if col in result_source.columns]
+    result = result_source[cols].copy()
     result = result.merge(
         stock_basic[["ts_code", "name", "industry", "market"]],
         on="ts_code",
         how="left",
     )
+    return result
+
+
+def _normalize_buy_ma_window(value: Optional[int]) -> Optional[int]:
+    if value is None or pd.isna(value):
+        return None
+    window = int(value)
+    if window not in (5, 10, 30):
+        raise ValueError("buy_ma_window must be one of None, 5, 10, or 30")
+    return window
+
+
+def _apply_ma_confirmation(
+    prices: pd.DataFrame,
+    first_touch: pd.DataFrame,
+    params: BacktestParams,
+    ma_window: int,
+) -> pd.DataFrame:
+    price_view = prices.sort_values(["ts_code", "trade_date"]).copy()
+    price_view["trade_index"] = price_view.groupby("ts_code").cumcount()
+    price_view["buy_ma_value"] = (
+        price_view.groupby("ts_code")["close_adj"]
+        .transform(lambda series: series.rolling(ma_window, min_periods=ma_window).mean())
+    )
+
+    touch_cols = [
+        "ts_code",
+        "first_touch_date",
+        "observation_high",
+        "observation_high_date",
+        "trigger_price",
+    ]
+    touch = first_touch[touch_cols].copy()
+    touch_indices = price_view[["ts_code", "trade_date", "trade_index"]].rename(
+        columns={"trade_date": "first_touch_date", "trade_index": "first_touch_index"}
+    )
+    touch = touch.merge(touch_indices, on=["ts_code", "first_touch_date"], how="left")
+
+    candidates = price_view.merge(touch, on="ts_code", how="inner")
+    candidates = candidates[
+        (candidates["trade_date"] >= candidates["first_touch_date"])
+        & (candidates["trade_date"] <= _date_str(params.buy_end))
+    ].copy()
+    candidates["ma_confirmed"] = (
+        pd.to_numeric(candidates["close_adj"], errors="coerce")
+        > pd.to_numeric(candidates["buy_ma_value"], errors="coerce")
+    )
+    candidates["price_touched_again"] = (
+        pd.to_numeric(candidates["low_adj"], errors="coerce")
+        <= pd.to_numeric(candidates["trigger_price"], errors="coerce")
+    )
+    confirmed = (
+        candidates[candidates["price_touched_again"] & candidates["ma_confirmed"]]
+        .sort_values(["ts_code", "trade_date"])
+        .groupby("ts_code")
+        .head(1)
+    )
+
+    if confirmed.empty:
+        confirmed_view = pd.DataFrame(
+            columns=["ts_code", "signal_date", "buy_price", "buy_ma_value", "confirm_trade_index"]
+        )
+    else:
+        confirmed_view = confirmed[
+            ["ts_code", "trade_date", "open_adj", "trigger_price", "buy_ma_value", "trade_index"]
+        ].rename(
+            columns={
+                "trade_date": "signal_date",
+                "trade_index": "confirm_trade_index",
+            }
+        )
+        confirmed_view["buy_price"] = confirmed_view[["open_adj", "trigger_price"]].min(axis=1)
+        confirmed_view = confirmed_view.drop(columns=["open_adj", "trigger_price"])
+
+    result = first_touch.merge(
+        touch[["ts_code", "first_touch_index"]],
+        on="ts_code",
+        how="left",
+    ).merge(confirmed_view, on="ts_code", how="left")
+    result["signal_date"] = result["signal_date"].fillna(result["first_touch_date"])
+    result["ma_pass"] = result["confirm_trade_index"].notna()
+    result["buy_ma_window"] = ma_window
+
+    actual_rows = price_view[
+        [
+            "ts_code",
+            "trade_date",
+            "open_adj",
+            "high_adj",
+            "low_adj",
+            "close_adj",
+            "down_limit_adj",
+            "amount_yuan",
+        ]
+    ].rename(columns={"trade_date": "signal_date"})
+    result = result.drop(
+        columns=[
+            col
+            for col in ("open_adj", "high_adj", "low_adj", "close_adj", "down_limit_adj", "amount_yuan")
+            if col in result.columns
+        ]
+    )
+    result = result.merge(actual_rows, on=["ts_code", "signal_date"], how="left")
     return result
 
 
@@ -468,10 +586,9 @@ def _add_quality_snapshot(
     if signals.empty:
         return signals
     result = signals.copy()
+    match_mask = result["ma_pass"].fillna(False) if "ma_pass" in result.columns else pd.Series(True, index=result.index)
     if params.use_liquidity_filter and "liquidity_pass" in result.columns:
-        match_mask = result["liquidity_pass"].fillna(False)
-    else:
-        match_mask = pd.Series(True, index=result.index)
+        match_mask = match_mask & result["liquidity_pass"].fillna(False)
     signal_dates = result.loc[match_mask, ["ts_code", "signal_date"]]
     signal_codes = set(signal_dates["ts_code"].dropna().astype(str).unique().tolist())
     financial = _latest_records_by_signal(
@@ -693,11 +810,20 @@ def _apply_sequential_filters(
     if signals.empty:
         return signals
     out = signals.copy()
-    out["first_failure_stage"] = pd.NA
-    out["first_failure_reason"] = pd.NA
+    if "first_failure_stage" not in out.columns:
+        out["first_failure_stage"] = pd.NA
+    if "first_failure_reason" not in out.columns:
+        out["first_failure_reason"] = pd.NA
     out["filter_pass"] = True
 
-    active = pd.Series(True, index=out.index)
+    ma_pass = out["ma_pass"].fillna(False) if "ma_pass" in out.columns else pd.Series(True, index=out.index)
+    out["stage_ma_pass"] = ma_pass
+    ma_failed = ~ma_pass
+    if ma_failed.any():
+        out.loc[ma_failed & out["first_failure_stage"].isna(), "first_failure_stage"] = "均线过滤"
+        out.loc[ma_failed & out["first_failure_reason"].isna(), "first_failure_reason"] = "均线未站上"
+
+    active = ma_pass.copy()
 
     def reject(mask: pd.Series, stage: str, reason: str) -> None:
         nonlocal active
@@ -779,6 +905,7 @@ def _apply_sequential_filters(
 
 def _stage_key(stage: str) -> str:
     return {
+        "均线过滤": "ma",
         "流动性": "liquidity",
         "财务数据": "financial",
         "ROE": "roe",
@@ -908,9 +1035,16 @@ def _add_tradability(signals: pd.DataFrame, params: BacktestParams) -> pd.DataFr
     out = signals.copy()
     if "down_limit_adj" in out.columns:
         down_limit = pd.to_numeric(out["down_limit_adj"], errors="coerce")
+        check_price = pd.to_numeric(out["trigger_price"], errors="coerce")
+        if "buy_ma_window" in out.columns and "buy_price" in out.columns:
+            ma_enabled = out["buy_ma_window"].notna()
+            check_price = check_price.mask(
+                ma_enabled,
+                pd.to_numeric(out["buy_price"], errors="coerce"),
+            )
         out["limit_blocked"] = (
             down_limit.notna()
-            & (out["trigger_price"] <= down_limit * (1 + params.limit_tolerance_pct))
+            & (check_price <= down_limit * (1 + params.limit_tolerance_pct))
         )
     else:
         out["limit_blocked"] = False
@@ -932,6 +1066,8 @@ def _select_layer_signals(
     if signals.empty:
         return signals
     selected = signals[signals["tradable_pass"]].copy()
+    if "ma_pass" in selected.columns:
+        selected = selected[selected["ma_pass"]]
     if layer in ("liquidity", "quality", "full") and params.use_liquidity_filter:
         selected = selected[selected["liquidity_pass"]]
     if layer in ("quality", "full") and params.use_quality_filter:
@@ -969,17 +1105,23 @@ def _simulate_trades(
         if exit_info is None:
             continue
         buy_price = float(signal["buy_price"])
-        rows.append(
-            _trade_row(
-                signal=signal,
-                buy_price=buy_price,
-                exit_date=exit_info["exit_date"],
-                exit_price=exit_info["exit_price"],
-                exit_reason=exit_info["exit_reason"],
-                is_open=exit_info["is_open"],
-                cost_model=cost_model,
-            )
+        row = _trade_row(
+            signal=signal,
+            buy_price=buy_price,
+            exit_date=exit_info["exit_date"],
+            exit_price=exit_info["exit_price"],
+            exit_reason=exit_info["exit_reason"],
+            is_open=exit_info["is_open"],
+            cost_model=cost_model,
         )
+        row.update(
+            {
+                "use_sell_confirmation": params.use_sell_confirmation,
+                "sell_confirmation_ma_window": params.sell_confirmation_ma_window,
+                "sell_confirmation_pullback_pct": params.sell_confirmation_pullback_pct,
+            }
+        )
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -1002,6 +1144,12 @@ def _build_exit_plan(
     price_view = price_view[price_view["trade_date"] <= trade_end].sort_values(
         ["ts_code", "trade_date"]
     )
+    if use_stop_rules and params.use_sell_confirmation:
+        ma_window = _normalize_sell_confirmation_ma_window(params.sell_confirmation_ma_window)
+        price_view["sell_confirmation_ma"] = (
+            price_view.groupby("ts_code", sort=False)["close_adj"]
+            .transform(lambda series: series.rolling(ma_window, min_periods=ma_window).mean())
+        )
 
     holding = price_view.merge(signal_view, on="ts_code", how="inner")
     holding = holding[holding["trade_date"] > holding["signal_date"]].sort_values(
@@ -1019,8 +1167,29 @@ def _build_exit_plan(
                 holding["stop_price"] = holding["buy_price"] * (1 - params.stop_loss_pct / 100.0)
                 holding["stop_hit"] = holding["low_adj"] <= holding["stop_price"]
                 holding["stop_exec_price"] = holding[["open_adj", "stop_price"]].min(axis=1)
-            holding["take_hit"] = holding["high_adj"] >= holding["take_price"]
-            holding["take_exec_price"] = holding[["open_adj", "take_price"]].max(axis=1)
+            if params.use_sell_confirmation:
+                holding["take_activated"] = holding["high_adj"] >= holding["take_price"]
+                holding["take_activated"] = (
+                    holding.groupby("_signal_id", sort=False)["take_activated"]
+                    .cummax()
+                    .astype(bool)
+                )
+                holding["sell_ma_hit"] = (
+                    holding["take_activated"]
+                    & holding["sell_confirmation_ma"].notna()
+                    & (holding["close_adj"] < holding["sell_confirmation_ma"])
+                )
+                pullback_line = holding["take_price"] * (
+                    1 - params.sell_confirmation_pullback_pct / 100.0
+                )
+                holding["sell_pullback_hit"] = (
+                    holding["take_activated"] & (holding["close_adj"] < pullback_line)
+                )
+                holding["take_hit"] = holding["sell_ma_hit"] | holding["sell_pullback_hit"]
+                holding["take_exec_price"] = holding["close_adj"]
+            else:
+                holding["take_hit"] = holding["high_adj"] >= holding["take_price"]
+                holding["take_exec_price"] = holding[["open_adj", "take_price"]].max(axis=1)
             event_rows = holding[holding["stop_hit"] | holding["take_hit"]]
             if not event_rows.empty:
                 first_events = event_rows.groupby("_signal_id", sort=False).head(1)
@@ -1031,7 +1200,11 @@ def _build_exit_plan(
                         "exit_price": float(
                             row["stop_exec_price"] if stopped else row["take_exec_price"]
                         ),
-                        "exit_reason": "止损" if stopped else "止盈",
+                        "exit_reason": (
+                            "止损"
+                            if stopped
+                            else _sell_confirmation_exit_reason(row, params)
+                        ),
                         "is_open": False,
                     }
 
@@ -1064,6 +1237,28 @@ def _build_exit_plan(
                 }
 
     return exits
+
+
+def _normalize_sell_confirmation_ma_window(value: int) -> int:
+    try:
+        window = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sell_confirmation_ma_window must be a positive integer") from exc
+    if window <= 0:
+        raise ValueError("sell_confirmation_ma_window must be a positive integer")
+    return window
+
+
+def _sell_confirmation_exit_reason(row: Dict[str, object], params: BacktestParams) -> str:
+    if not params.use_sell_confirmation:
+        return "止盈"
+    ma_hit = bool(row.get("sell_ma_hit", False))
+    pullback_hit = bool(row.get("sell_pullback_hit", False))
+    if ma_hit and pullback_hit:
+        return "止盈确认-跌破均线及回落"
+    if ma_hit:
+        return "止盈确认-跌破均线"
+    return "止盈确认-回落"
 
 
 def _find_exit(
@@ -1123,6 +1318,9 @@ def _trade_row(
         "signal_date": _date_str(signal["signal_date"]),
         "buy_date": _date_str(signal["signal_date"]),
         "exit_date": exit_date,
+        "first_touch_date": signal.get("first_touch_date"),
+        "buy_ma_window": signal.get("buy_ma_window"),
+        "buy_ma_value": signal.get("buy_ma_value"),
         "observation_high_date": signal.get("observation_high_date"),
         "observation_high": signal.get("observation_high"),
         "trigger_price": signal.get("trigger_price"),
@@ -1169,7 +1367,8 @@ def _build_funnel(
             _funnel_row("基础股票池", basic_count, all_count),
             _funnel_row("观察期有效高点", obs_count, basic_count),
             _funnel_row("触发价格回撤", price_count, obs_count),
-            _funnel_row("通过流动性", 0, price_count),
+            _funnel_row("均线过滤(收盘>MA)", 0, price_count),
+            _funnel_row("通过流动性", 0, 0),
             _funnel_row("有已公告财务数据", 0, 0),
             _funnel_row("通过 ROE", 0, 0),
             _funnel_row("通过营收同比", 0, 0),
@@ -1188,7 +1387,9 @@ def _build_funnel(
             _funnel_row("观察期有效高点", obs_count, basic_count),
             _funnel_row("触发价格回撤", price_count, obs_count),
         ]
-        previous = price_count
+        ma_count = _safe_bool_sum(signals, "stage_ma_pass", price_count)
+        rows.append(_funnel_row("均线过滤(收盘>MA)", ma_count, price_count))
+        previous = ma_count
         for label, column in [
             ("通过流动性", "stage_liquidity_pass"),
             ("有已公告财务数据", "stage_financial_pass"),
@@ -1249,11 +1450,12 @@ def _build_logs(
 
 def _log_stages_for_layer(layer: str) -> set[str]:
     if layer == "price":
-        return {"成交"}
+        return {"均线过滤", "成交"}
     if layer == "liquidity":
-        return {"流动性", "成交"}
+        return {"均线过滤", "流动性", "成交"}
     return {
         "基础股票池",
+        "均线过滤",
         "流动性",
         "财务数据",
         "ROE",

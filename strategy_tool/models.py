@@ -24,6 +24,10 @@ class BacktestParams:
     exclude_bj: bool = True
     use_liquidity_filter: bool = True
     use_quality_filter: bool = True
+    buy_ma_window: Optional[int] = None
+    use_sell_confirmation: bool = False
+    sell_confirmation_ma_window: int = 10
+    sell_confirmation_pullback_pct: float = 10.0
     limit_tolerance_pct: float = 0.001
     benchmark_codes: Tuple[str, ...] = ("000300.SH", "000905.SH")
 

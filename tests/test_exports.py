@@ -158,7 +158,139 @@ def test_sweep_excel_report_ranking_headers_are_chinese():
     assert "annualized_return" not in headers
 
 
-def _params(observation_start: str, x_pct: float = 50) -> BacktestParams:
+def test_excel_report_trade_detail_excludes_signal_wait_days():
+    result = _result("000001.SZ", 0.10)
+    result.trades["signal_wait_days"] = 2
+
+    workbook = load_workbook(BytesIO(build_excel_report(result, params=_params("20240101"))))
+
+    headers = [cell.value for cell in workbook["交易明细"][1]]
+    assert "信号期时长" not in headers
+
+
+def test_sweep_excel_report_includes_ma_window_context():
+    params_by_id = {
+        1: _params("20240101", x_pct=50, buy_ma_window=None),
+        2: _params(
+            "20240102",
+            x_pct=60,
+            buy_ma_window=5,
+            use_sell_confirmation=True,
+            sell_confirmation_ma_window=10,
+            sell_confirmation_pullback_pct=10,
+        ),
+    }
+    results = {
+        1: _result("000001.SZ", 0.10),
+        2: _result("000002.SZ", 0.20),
+    }
+    summary = pd.DataFrame(
+        [
+            {
+                "run_id": 1,
+                "参数组合": "#1",
+                "x_pct": 50,
+                "take_profit_pct": 20,
+                "stop_loss_pct": None,
+                "liquidity_amount_yuan": 30_000_000,
+                "buy_ma_window": None,
+                "use_sell_confirmation": False,
+                "sell_confirmation_ma_window": 10,
+                "sell_confirmation_pullback_pct": 10,
+                "annualized_return": 0.10,
+                "max_capital_return": 0.12,
+            },
+            {
+                "run_id": 2,
+                "参数组合": "#2",
+                "x_pct": 60,
+                "take_profit_pct": 25,
+                "stop_loss_pct": 10,
+                "liquidity_amount_yuan": 50_000_000,
+                "buy_ma_window": 5,
+                "use_sell_confirmation": True,
+                "sell_confirmation_ma_window": 10,
+                "sell_confirmation_pullback_pct": 10,
+                "annualized_return": 0.20,
+                "max_capital_return": 0.18,
+            },
+        ]
+    )
+
+    workbook = load_workbook(
+        BytesIO(
+            build_sweep_excel_report(
+                summary,
+                results[1],
+                params_by_id[1],
+                all_results=results,
+                params_by_id=params_by_id,
+            )
+        )
+    )
+
+    ranking_headers = [cell.value for cell in workbook["参数排行"][1]]
+    trade_headers = [cell.value for cell in workbook["全部交易明细"][1]]
+    trade_rows = list(workbook["全部交易明细"].iter_rows(values_only=True))
+    ma_index = trade_headers.index("均线确认")
+    sell_confirmation_index = trade_headers.index("卖出确认")
+
+    assert "均线确认" in ranking_headers
+    assert "卖出确认" in ranking_headers
+    assert "卖出确认MA" in ranking_headers
+    assert "卖出回落%" in ranking_headers
+    assert "均线确认" in trade_headers
+    assert "卖出确认" in trade_headers
+    assert {row[ma_index] for row in trade_rows[1:]} == {"关闭", "MA5"}
+    assert {row[sell_confirmation_index] for row in trade_rows[1:]} == {"关闭", "开启"}
+
+
+def test_sweep_excel_report_handles_trade_ma_column_without_duplicate_context():
+    params_by_id = {
+        1: _params("20240101", x_pct=50, buy_ma_window=5),
+    }
+    result = _result("000001.SZ", 0.10)
+    result.trades["buy_ma_window"] = 5
+    summary = pd.DataFrame(
+        [
+            {
+                "run_id": 1,
+                "参数组合": "#1",
+                "x_pct": 50,
+                "take_profit_pct": 20,
+                "stop_loss_pct": None,
+                "liquidity_amount_yuan": 30_000_000,
+                "buy_ma_window": 5,
+                "annualized_return": 0.10,
+                "max_capital_return": 0.12,
+            }
+        ]
+    )
+
+    workbook = load_workbook(
+        BytesIO(
+            build_sweep_excel_report(
+                summary,
+                result,
+                params_by_id[1],
+                all_results={1: result},
+                params_by_id=params_by_id,
+            )
+        )
+    )
+
+    headers = [cell.value for cell in workbook["全部交易明细"][1]]
+    assert headers.count("均线确认") == 1
+
+
+def _params(
+    observation_start: str,
+    x_pct: float = 50,
+    buy_ma_window: int | None = None,
+    use_sell_confirmation: bool = False,
+    sell_confirmation_ma_window: int = 10,
+    sell_confirmation_pullback_pct: float = 10.0,
+) -> BacktestParams:
     return BacktestParams(
         observation_start=observation_start,
         observation_end="20240131",
@@ -166,6 +298,10 @@ def _params(observation_start: str, x_pct: float = 50) -> BacktestParams:
         buy_end="20240229",
         trade_end="20240331",
         x_pct=x_pct,
+        buy_ma_window=buy_ma_window,
+        use_sell_confirmation=use_sell_confirmation,
+        sell_confirmation_ma_window=sell_confirmation_ma_window,
+        sell_confirmation_pullback_pct=sell_confirmation_pullback_pct,
     )
 
 

@@ -82,6 +82,7 @@ st.markdown(
 
 APP_MIN_DATE = date(1990, 1, 1)
 RUN_MODES = ["单次回测", "自动寻优"]
+BUY_MA_OPTIONS = ["关闭", "MA5", "MA10", "MA30"]
 
 
 def main() -> None:
@@ -99,12 +100,45 @@ def main() -> None:
         render_settings_page()
 
 
+def resolve_base_parameter_values(
+    run_mode: str,
+    *,
+    use_stop: bool,
+    stop_loss_pct: float | None,
+    liquidity_amount: float,
+    sweep_inputs: Dict[str, Any],
+) -> tuple[float | None, float]:
+    resolved_stop_loss_pct = stop_loss_pct if use_stop else None
+    resolved_liquidity_amount = float(liquidity_amount)
+    if run_mode != "自动寻优":
+        return resolved_stop_loss_pct, resolved_liquidity_amount
+
+    base_use_stop = bool(sweep_inputs.get("base_use_stop"))
+    base_stop_loss_pct = sweep_inputs.get("base_stop_loss_pct")
+    base_liquidity_amount_wan = sweep_inputs.get("base_liquidity_amount_wan")
+    resolved_stop_loss_pct = (
+        float(base_stop_loss_pct)
+        if base_use_stop and base_stop_loss_pct is not None
+        else None
+    )
+    if base_liquidity_amount_wan is not None:
+        resolved_liquidity_amount = float(base_liquidity_amount_wan)
+    return resolved_stop_loss_pct, resolved_liquidity_amount
+
+
 def render_backtest_page() -> None:
     with st.sidebar:
         st.header("回测参数")
         run_mode = st.selectbox("回测模式", RUN_MODES)
         latest_date = date.today()
         year_start = date(latest_date.year, 1, 1)
+        use_stop = False
+        stop_loss_pct = None
+        liquidity_amount = 3000.0
+        buy_ma_window = None
+        use_sell_confirmation = False
+        sell_confirmation_ma_window = 10
+        sell_confirmation_pullback_pct = 10.0
         if run_mode == "自动寻优":
             observation_start = year_start
             observation_end = year_start
@@ -128,19 +162,44 @@ def render_backtest_page() -> None:
             buy_end = _date_input(buy_col2, "买入期结束", year_start, key="buy_end")
             trade_end = _date_input("交易截止日", latest_date, key="trade_end")
             x_pct = st.slider("回撤触发 x%", 5.0, 100.0, 30.0, 5.0)
+            buy_ma_window = _ma_label_to_window(
+                st.selectbox("均线确认", options=["关闭", "MA5", "MA10", "MA30"])
+            )
             take_profit_pct = st.slider("止盈 y1%", 5.0, 100.0, 60.0, 5.0)
-        use_stop = st.checkbox("启用止损 y2%", value=False)
-        stop_loss_pct = (
-            st.slider("止损 y2%", 5.0, 80.0, 20.0, 5.0)
-            if use_stop
-            else None
-        )
-        liquidity_amount = st.number_input(
-            "近60日平均成交额阈值（万元）",
-            min_value=0.0,
-            value=3000.0,
-            step=500.0,
-        )
+            use_sell_confirmation = st.checkbox("启用止盈后卖出确认", value=False)
+            if use_sell_confirmation:
+                sell_col1, sell_col2 = st.columns(2)
+                sell_confirmation_ma_window = int(
+                    sell_col1.number_input(
+                        "MA天数",
+                        min_value=1,
+                        value=10,
+                        step=1,
+                        key="sell_confirmation_ma_window",
+                    )
+                )
+                sell_confirmation_pullback_pct = float(
+                    sell_col2.number_input(
+                        "回落比例%",
+                        min_value=0.1,
+                        max_value=100.0,
+                        value=10.0,
+                        step=1.0,
+                        key="sell_confirmation_pullback_pct",
+                    )
+                )
+            use_stop = st.checkbox("启用止损 y2%", value=False)
+            stop_loss_pct = (
+                st.slider("止损 y2%", 5.0, 80.0, 20.0, 5.0)
+                if use_stop
+                else None
+            )
+            liquidity_amount = st.number_input(
+                "近60日平均成交额阈值（万元）",
+                min_value=0.0,
+                value=3000.0,
+                step=500.0,
+            )
         run_decomposition_analysis = False
         if run_mode == "单次回测":
             run_decomposition_analysis = st.checkbox(
@@ -160,6 +219,23 @@ def render_backtest_page() -> None:
             take_profit_pct = float(
                 sweep_inputs.get("take_profit_fixed_value") or take_profit_pct
             )
+            buy_ma_window = _ma_label_to_window(
+                sweep_inputs.get("buy_ma_fixed_value") or "关闭"
+            )
+            use_sell_confirmation = bool(sweep_inputs.get("base_use_sell_confirmation"))
+            sell_confirmation_ma_window = int(
+                sweep_inputs.get("base_sell_confirmation_ma_window") or 10
+            )
+            sell_confirmation_pullback_pct = float(
+                sweep_inputs.get("base_sell_confirmation_pullback_pct") or 10.0
+            )
+        stop_loss_pct, liquidity_amount = resolve_base_parameter_values(
+            run_mode,
+            use_stop=use_stop,
+            stop_loss_pct=stop_loss_pct,
+            liquidity_amount=liquidity_amount,
+            sweep_inputs=sweep_inputs,
+        )
         thresholds = render_filter_controls()
         st.header("交易成本")
         commission_rate = st.number_input("佣金率", value=0.00025, format="%.6f")
@@ -181,6 +257,10 @@ def render_backtest_page() -> None:
         take_profit_pct=take_profit_pct,
         stop_loss_pct=stop_loss_pct,
         liquidity_amount_yuan=liquidity_amount * 10_000,
+        buy_ma_window=buy_ma_window,
+        use_sell_confirmation=use_sell_confirmation,
+        sell_confirmation_ma_window=sell_confirmation_ma_window,
+        sell_confirmation_pullback_pct=sell_confirmation_pullback_pct,
     )
     cost_model = CostModel(
         commission_rate=commission_rate,
@@ -265,6 +345,7 @@ def render_backtest_page() -> None:
             else:
                 params_list = _build_optimization_params(params, sweep_inputs)
                 start, end = sweep_date_range(params_list)
+                start = min(_bundle_start_for_params(item) for item in params_list)
                 bundle = load_bundle(start, end)
                 summary, results = run_parameter_sweep(
                     bundle,
@@ -319,7 +400,7 @@ def render_backtest_page() -> None:
 
 def render_optimization_controls() -> Dict[str, Any]:
     with st.expander("自动寻优参数设置", expanded=True):
-        st.caption("每个条件可固定为左侧当前值，也可改为范围寻优；范围按起点、终点、步长生成组合。")
+        st.caption("每个条件可固定为当前基准值，也可改为范围寻优；范围按起点、终点、步长生成组合。")
         st.caption("日期按年份滚动：每年向后平移一次，价格观察期结束不超过滚动结束边界。")
         date_col1, date_col2 = st.columns(2)
         rolling_start = _date_input(
@@ -334,7 +415,7 @@ def render_optimization_controls() -> Dict[str, Any]:
             date(2026, 1, 1),
             key="optimization_rolling_end",
         )
-        span_col1, span_col2, span_col3 = st.columns(3)
+        span_col1, span_col2, span_col3 = st.columns([1.25, 1.0, 1.0])
         observation_years = span_col1.number_input(
             "价格观察期跨度（年）",
             min_value=1,
@@ -428,10 +509,90 @@ def render_optimization_controls() -> Dict[str, Any]:
             5000.0,
             1000.0,
         )
+        buy_ma_mode = st.radio(
+            "均线确认",
+            options=["固定当前值", "组合寻优"],
+            horizontal=True,
+            key="optimization_buy_ma_mode",
+        )
+        if buy_ma_mode == "固定当前值":
+            buy_ma_fixed_value = st.selectbox(
+                "均线确认固定值",
+                options=BUY_MA_OPTIONS,
+                key="optimization_buy_ma_fixed",
+            )
+            buy_ma_values = []
+        else:
+            buy_ma_fixed_value = "关闭"
+            buy_ma_values = st.multiselect(
+                "均线确认组合",
+                options=BUY_MA_OPTIONS,
+                default=BUY_MA_OPTIONS,
+                key="optimization_buy_ma_values",
+            )
+        st.caption("当前基准设置")
+        base_use_stop = st.checkbox(
+            "启用止损 y2%",
+            value=False,
+            key="optimization_base_use_stop",
+        )
+        base_stop_loss_pct = (
+            st.slider(
+                "止损 y2%",
+                5.0,
+                80.0,
+                20.0,
+                5.0,
+                key="optimization_base_stop_loss_pct",
+            )
+            if base_use_stop
+            else None
+        )
+        base_use_sell_confirmation = st.checkbox(
+            "启用止盈后卖出确认",
+            value=False,
+            key="optimization_base_use_sell_confirmation",
+        )
+        base_sell_confirmation_ma_window = 10
+        base_sell_confirmation_pullback_pct = 10.0
+        if base_use_sell_confirmation:
+            sell_col1, sell_col2 = st.columns(2)
+            base_sell_confirmation_ma_window = int(
+                sell_col1.number_input(
+                    "卖出确认MA天数",
+                    min_value=1,
+                    value=10,
+                    step=1,
+                    key="optimization_base_sell_confirmation_ma_window",
+                )
+            )
+            base_sell_confirmation_pullback_pct = float(
+                sell_col2.number_input(
+                    "卖出确认回落比例%",
+                    min_value=0.1,
+                    max_value=100.0,
+                    value=10.0,
+                    step=1.0,
+                    key="optimization_base_sell_confirmation_pullback_pct",
+                )
+            )
+        base_liquidity_amount_wan = st.number_input(
+            "近60日平均成交额阈值（万元）",
+            min_value=0.0,
+            value=3000.0,
+            step=500.0,
+            key="optimization_base_liquidity_amount_wan",
+        )
         top_n = st.number_input("Top N", min_value=1, max_value=100, value=20, step=1)
         st.caption(f"单次最多运行 {MAX_SWEEP_COMBINATIONS} 组组合。")
     return {
         "optimization_grid": True,
+        "base_use_stop": base_use_stop,
+        "base_stop_loss_pct": base_stop_loss_pct,
+        "base_use_sell_confirmation": base_use_sell_confirmation,
+        "base_sell_confirmation_ma_window": base_sell_confirmation_ma_window,
+        "base_sell_confirmation_pullback_pct": base_sell_confirmation_pullback_pct,
+        "base_liquidity_amount_wan": float(base_liquidity_amount_wan),
         "rolling_start": _date_value(rolling_start),
         "rolling_end": _date_value(rolling_end),
         "observation_years": int(observation_years),
@@ -456,6 +617,9 @@ def render_optimization_controls() -> Dict[str, Any]:
         "liquidity_start": liquidity_start,
         "liquidity_end": liquidity_end,
         "liquidity_step": liquidity_step,
+        "buy_ma_mode": buy_ma_mode,
+        "buy_ma_fixed_value": buy_ma_fixed_value,
+        "buy_ma_values": buy_ma_values,
         "top_n": int(top_n),
     }
 
@@ -606,6 +770,12 @@ def _build_optimization_params(
             min_value=0,
         )
         liquidity_values = [value * 10_000 for value in liquidity_values_wan]
+    buy_ma_values = []
+    if sweep_inputs.get("buy_ma_mode") == "组合寻优":
+        buy_ma_values = [
+            _ma_label_to_window(label)
+            for label in (sweep_inputs.get("buy_ma_values") or [])
+        ]
     date_scenarios = build_rolling_date_scenarios(
         str(sweep_inputs.get("rolling_start") or base_params.observation_start),
         str(sweep_inputs.get("rolling_end") or base_params.observation_end),
@@ -619,6 +789,7 @@ def _build_optimization_params(
         take_profit_values=take_profit_values,
         stop_loss_values=stop_loss_values,
         liquidity_amount_yuan_values=liquidity_values,
+        buy_ma_window_values=buy_ma_values,
         date_scenarios=date_scenarios,
         max_combinations=MAX_SWEEP_COMBINATIONS,
     )
@@ -727,6 +898,10 @@ def _format_sweep_summary(summary: pd.DataFrame) -> pd.DataFrame:
         "take_profit_pct": "止盈%",
         "stop_loss_pct": "止损%",
         "liquidity_amount_yuan": "成交额阈值",
+        "buy_ma_window": "均线确认",
+        "use_sell_confirmation": "卖出确认",
+        "sell_confirmation_ma_window": "卖出确认MA",
+        "sell_confirmation_pullback_pct": "卖出回落%",
         "trade_count": "交易数",
         "total_pnl": "总净收益",
         "max_capital_used": "最大资金占用",
@@ -752,6 +927,20 @@ def _format_sweep_summary(summary: pd.DataFrame) -> pd.DataFrame:
         display["成交额阈值"] = display["成交额阈值"].map(
             lambda value: "" if pd.isna(value) else f"{float(value) / 10_000:,.0f}万"
         )
+    if "均线确认" in display.columns:
+        display["均线确认"] = display["均线确认"].map(_ma_window_label)
+    if "卖出确认" in display.columns:
+        display["卖出确认"] = display["卖出确认"].map(
+            lambda value: "开启" if bool(value) else "关闭"
+        )
+    if "卖出确认MA" in display.columns:
+        display["卖出确认MA"] = display["卖出确认MA"].map(
+            lambda value: "" if pd.isna(value) else f"MA{int(value)}"
+        )
+    if "卖出回落%" in display.columns:
+        display["卖出回落%"] = display["卖出回落%"].map(
+            lambda value: "" if pd.isna(value) else f"{float(value):.1f}"
+        )
     for column in ["交易数"]:
         if column in display.columns:
             display[column] = display[column].map(lambda value: f"{float(value):.0f}")
@@ -771,9 +960,13 @@ def _format_sweep_summary(summary: pd.DataFrame) -> pd.DataFrame:
 def _sweep_option_label(row: Dict[str, Any]) -> str:
     stop_loss = row.get("stop_loss_pct")
     stop_text = "无" if stop_loss is None or pd.isna(stop_loss) else f"{float(stop_loss):.1f}%"
+    ma_text = _ma_window_label(row.get("buy_ma_window"))
+    sell_confirmation_text = "开启" if bool(row.get("use_sell_confirmation")) else "关闭"
     return (
         f"#{int(row['run_id'])} · "
         f"x={float(row.get('x_pct', 0)):.1f}% · "
+        f"均线={ma_text} · "
+        f"卖出确认={sell_confirmation_text} · "
         f"止盈={float(row.get('take_profit_pct', 0)):.1f}% · "
         f"止损={stop_text} · "
         f"年化={_pct(float(row.get('annualized_return') or 0))} · "
@@ -1628,9 +1821,22 @@ def _format_duration(seconds: float | None) -> str:
 
 
 def _load_data_for_params(params: BacktestParams):
-    start = min(params.observation_start, params.buy_start)
+    start = _bundle_start_for_params(params)
     end = params.trade_end
     return load_bundle(start, end)
+
+
+def _bundle_start_for_params(params: BacktestParams) -> str:
+    start = min(params.observation_start, params.buy_start)
+    ma_windows = []
+    if params.buy_ma_window:
+        ma_windows.append(int(params.buy_ma_window))
+    if params.use_sell_confirmation and params.sell_confirmation_ma_window:
+        ma_windows.append(int(params.sell_confirmation_ma_window))
+    if ma_windows:
+        parsed = pd.to_datetime(start) - pd.Timedelta(days=max(ma_windows) * 3)
+        start = max(parsed.date(), APP_MIN_DATE).strftime("%Y%m%d")
+    return start
 
 
 def _date_input(container_or_label, label_or_value, value=None, key: str | None = None):
@@ -1669,6 +1875,21 @@ def _display_date(value: str) -> str:
     return pd.to_datetime(value).strftime("%Y-%m-%d")
 
 
+def _ma_label_to_window(label: object) -> int | None:
+    text = "" if label is None or pd.isna(label) else str(label)
+    if text == "关闭":
+        return None
+    if text.startswith("MA"):
+        return int(text.replace("MA", "", 1))
+    return None
+
+
+def _ma_window_label(value: object) -> str:
+    if value is None or pd.isna(value):
+        return "关闭"
+    return f"MA{int(value)}"
+
+
 def _format_trade_display(trades: pd.DataFrame) -> pd.DataFrame:
     display = rename_columns(trades, TRADE_COLUMN_LABELS)
     percent_columns = ["毛收益率", "净收益率"]
@@ -1676,6 +1897,7 @@ def _format_trade_display(trades: pd.DataFrame) -> pd.DataFrame:
         "观察期最高价",
         "回撤触发价",
         "买入价",
+        "买入日均线",
         "卖出/盯市价",
     ]
     money_columns = [
@@ -1698,6 +1920,8 @@ def _format_trade_display(trades: pd.DataFrame) -> pd.DataFrame:
             display[column] = display[column].map(_money)
     if "是否未平仓" in display.columns:
         display["是否未平仓"] = display["是否未平仓"].map(lambda value: "是" if bool(value) else "否")
+    if "均线确认" in display.columns:
+        display["均线确认"] = display["均线确认"].map(_ma_window_label)
     return display
 
 

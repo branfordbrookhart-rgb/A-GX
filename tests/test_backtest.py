@@ -42,6 +42,115 @@ class BacktestRulesTest(unittest.TestCase):
         self.assertEqual(result.trades.iloc[0]["exit_reason"], "未平仓盯市")
         self.assertTrue(bool(result.trades.iloc[0]["is_open"]))
 
+    def test_ma_confirmation_disabled_keeps_original_buy_price(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            buy_ma_window=None,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["buy_date"], "20230104")
+        self.assertEqual(result.trades.iloc[0]["buy_price"], 14.0)
+
+    def test_ma_confirmation_requires_price_touch_again_on_confirmation_day(self):
+        bundle = _single_stock_path([10, 11, 12, 13, 20, 13, 16, 10, 10, 14, 18])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230106",
+            buy_start="20230109",
+            buy_end="20230113",
+            trade_end="20230116",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            buy_ma_window=5,
+        )
+
+        result = run_backtest(bundle, params)
+
+        trade = result.trades.iloc[0]
+        self.assertEqual(trade["buy_date"], "20230113")
+        self.assertEqual(trade["signal_date"], "20230113")
+        self.assertEqual(trade["first_touch_date"], "20230109")
+        self.assertEqual(trade["buy_price"], 14.0)
+        self.assertLessEqual(trade["buy_price"], trade["trigger_price"])
+        ma_row = result.funnel[result.funnel["stage"] == "均线过滤(收盘>MA)"].iloc[0]
+        self.assertEqual(ma_row["count"], 1)
+
+    def test_ma_confirmation_rejects_when_history_is_insufficient(self):
+        bundle = _single_stock_path([20, 13, 16, 18])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230102",
+            buy_start="20230103",
+            buy_end="20230105",
+            trade_end="20230105",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            buy_ma_window=5,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertTrue(result.trades.empty)
+        self.assertEqual(result.logs.iloc[0]["stage"], "均线过滤")
+        self.assertEqual(result.logs.iloc[0]["reason"], "均线未站上")
+
+    def test_ma_confirmation_rejects_when_not_crossed_inside_buy_window(self):
+        bundle = _single_stock_path([10, 11, 12, 13, 20, 13, 13, 13, 18])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230106",
+            buy_start="20230109",
+            buy_end="20230111",
+            trade_end="20230112",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            buy_ma_window=5,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertTrue(result.trades.empty)
+        ma_row = result.funnel[result.funnel["stage"] == "均线过滤(收盘>MA)"].iloc[0]
+        self.assertEqual(ma_row["count"], 0)
+        self.assertEqual(result.logs.iloc[0]["stage"], "均线过滤")
+
+    def test_ma_confirmation_ignores_cross_after_buy_window(self):
+        bundle = _single_stock_path([10, 11, 12, 13, 20, 13, 13, 13, 18])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230106",
+            buy_start="20230109",
+            buy_end="20230111",
+            trade_end="20230112",
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            buy_ma_window=5,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertTrue(result.trades.empty)
+        self.assertNotIn("20230112", result.signals["signal_date"].tolist())
+
     def test_stop_loss_sells_after_t_plus_one(self):
         bundle = _single_stock_path([10, 20, 14, 12, 11, 10])
         params = BacktestParams(
@@ -75,6 +184,126 @@ class BacktestRulesTest(unittest.TestCase):
         result = run_backtest(bundle, params)
         self.assertEqual(result.trades.iloc[0]["exit_reason"], "止盈")
         self.assertEqual(result.trades.iloc[0]["exit_date"], "20230105")
+
+    def test_sell_confirmation_waits_after_take_price_until_confirmation(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+            use_sell_confirmation=True,
+            sell_confirmation_ma_window=3,
+            sell_confirmation_pullback_pct=10,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "未平仓盯市")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230109")
+        self.assertTrue(bool(result.trades.iloc[0]["is_open"]))
+
+    def test_sell_confirmation_exits_when_close_falls_below_ma_after_take_price(self):
+        bundle = _single_stock_path([20, 20, 14, 17, 16.2, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+            use_sell_confirmation=True,
+            sell_confirmation_ma_window=5,
+            sell_confirmation_pullback_pct=10,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止盈确认-跌破均线")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230106")
+        self.assertAlmostEqual(result.trades.iloc[0]["exit_price"], 16.2)
+
+    def test_sell_confirmation_exits_when_close_falls_below_pullback_line(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 15.0, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+            use_sell_confirmation=True,
+            sell_confirmation_ma_window=10,
+            sell_confirmation_pullback_pct=10,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止盈确认-回落")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230106")
+        self.assertAlmostEqual(result.trades.iloc[0]["exit_price"], 15.0)
+
+    def test_sell_confirmation_records_both_confirmation_reasons(self):
+        bundle = _single_stock_path([20, 20, 14, 17, 14, 19])
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+            use_sell_confirmation=True,
+            sell_confirmation_ma_window=5,
+            sell_confirmation_pullback_pct=10,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止盈确认-跌破均线及回落")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230106")
+        self.assertAlmostEqual(result.trades.iloc[0]["exit_price"], 14.0)
+
+    def test_stop_loss_still_wins_over_sell_confirmation(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
+        hit_day = bundle.prices["trade_date"] == "20230105"
+        bundle.prices.loc[hit_day, "open"] = 14
+        bundle.prices.loc[hit_day, "high"] = 20
+        bundle.prices.loc[hit_day, "low"] = 12
+        bundle.prices.loc[hit_day, "close"] = 14
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230109",
+            x_pct=70,
+            take_profit_pct=20,
+            stop_loss_pct=10,
+            liquidity_amount_yuan=0,
+            use_sell_confirmation=True,
+            sell_confirmation_ma_window=3,
+            sell_confirmation_pullback_pct=10,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["exit_reason"], "止损")
+        self.assertEqual(result.trades.iloc[0]["exit_date"], "20230105")
+        self.assertEqual(result.trades.iloc[0]["exit_price"], 12.6)
 
     def test_stop_loss_wins_when_stop_and_take_profit_hit_same_day(self):
         bundle = _single_stock_path([10, 20, 14, 17, 18, 19])
@@ -438,6 +667,14 @@ class BacktestRulesTest(unittest.TestCase):
                             "list_date": "20230101",
                             "list_status": "L",
                         },
+                        {
+                            "ts_code": "000006.SZ",
+                            "name": "未来上市样本",
+                            "industry": "软件服务",
+                            "market": "主板",
+                            "list_date": "20260515",
+                            "list_status": "L",
+                        },
                     ]
                 ),
             ],
@@ -469,6 +706,7 @@ class BacktestRulesTest(unittest.TestCase):
         self.assertEqual(reasons["000003.BJ"], "北交所股票已排除")
         self.assertEqual(reasons["000004.SZ"], "ST、*ST 或退市相关股票")
         self.assertEqual(reasons["000005.SZ"], "上市不足 250 天")
+        self.assertEqual(reasons["000006.SZ"], "上市不足 250 天")
 
     def test_decomposition_has_four_layers(self):
         bundle = _sample_bundle()

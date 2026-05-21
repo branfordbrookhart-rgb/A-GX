@@ -96,6 +96,7 @@ def build_parameter_grid(
     take_profit_values: Iterable[Optional[float]] = (),
     stop_loss_values: Iterable[Optional[float]] = (),
     liquidity_amount_yuan_values: Iterable[Optional[float]] = (),
+    buy_ma_window_values: Iterable[Optional[int]] = (),
     date_scenarios: Iterable[dict[str, str]] = (),
     max_combinations: int = MAX_SWEEP_COMBINATIONS,
 ) -> list[BacktestParams]:
@@ -106,6 +107,7 @@ def build_parameter_grid(
         liquidity_amount_yuan_values,
         base_params.liquidity_amount_yuan,
     )
+    ma_items = _values_or_default(buy_ma_window_values, base_params.buy_ma_window)
     date_items = list(date_scenarios) or [
         {
             "observation_start": base_params.observation_start,
@@ -115,7 +117,14 @@ def build_parameter_grid(
             "trade_end": base_params.trade_end,
         }
     ]
-    total = len(x_items) * len(take_items) * len(stop_items) * len(liquidity_items) * len(date_items)
+    total = (
+        len(x_items)
+        * len(take_items)
+        * len(stop_items)
+        * len(liquidity_items)
+        * len(ma_items)
+        * len(date_items)
+    )
     if total > max_combinations:
         raise ParameterSweepError(
             f"参数组合共 {total} 组，超过上限 {max_combinations} 组；请缩小列表范围。"
@@ -127,25 +136,29 @@ def build_parameter_grid(
             for take_profit_pct in take_items:
                 for stop_loss_pct in stop_items:
                     for liquidity_amount_yuan in liquidity_items:
-                        params = replace(
-                            base_params,
-                            observation_start=dates["observation_start"],
-                            observation_end=dates["observation_end"],
-                            buy_start=dates["buy_start"],
-                            buy_end=dates["buy_end"],
-                            trade_end=dates["trade_end"],
-                            x_pct=float(x_pct),
-                            take_profit_pct=float(take_profit_pct),
-                            stop_loss_pct=(
-                                None if stop_loss_pct is None else float(stop_loss_pct)
-                            ),
-                            liquidity_amount_yuan=float(liquidity_amount_yuan),
-                        )
-                        key = _params_key(params)
-                        if key in run_keys:
-                            continue
-                        run_keys.add(key)
-                        params_list.append(params)
+                        for buy_ma_window in ma_items:
+                            params = replace(
+                                base_params,
+                                observation_start=dates["observation_start"],
+                                observation_end=dates["observation_end"],
+                                buy_start=dates["buy_start"],
+                                buy_end=dates["buy_end"],
+                                trade_end=dates["trade_end"],
+                                x_pct=float(x_pct),
+                                take_profit_pct=float(take_profit_pct),
+                                stop_loss_pct=(
+                                    None if stop_loss_pct is None else float(stop_loss_pct)
+                                ),
+                                liquidity_amount_yuan=float(liquidity_amount_yuan),
+                                buy_ma_window=(
+                                    None if buy_ma_window is None else int(buy_ma_window)
+                                ),
+                            )
+                            key = _params_key(params)
+                            if key in run_keys:
+                                continue
+                            run_keys.add(key)
+                            params_list.append(params)
     return params_list
 
 
@@ -190,6 +203,10 @@ def summarize_sweep_result(
         "take_profit_pct": params.take_profit_pct,
         "stop_loss_pct": params.stop_loss_pct,
         "liquidity_amount_yuan": params.liquidity_amount_yuan,
+        "buy_ma_window": params.buy_ma_window,
+        "use_sell_confirmation": params.use_sell_confirmation,
+        "sell_confirmation_ma_window": params.sell_confirmation_ma_window,
+        "sell_confirmation_pullback_pct": params.sell_confirmation_pullback_pct,
         "trade_count": metrics.get("trade_count", 0.0),
         "total_pnl": metrics.get("total_pnl", 0.0),
         "max_capital_used": metrics.get("max_capital_used", 0.0),
@@ -263,6 +280,10 @@ def _params_key(params: BacktestParams) -> tuple:
         params.take_profit_pct,
         params.stop_loss_pct,
         params.liquidity_amount_yuan,
+        params.buy_ma_window,
+        params.use_sell_confirmation,
+        params.sell_confirmation_ma_window,
+        params.sell_confirmation_pullback_pct,
     )
 
 
