@@ -90,6 +90,16 @@ def test_single_run_renders_sell_confirmation_unit_default_off():
     assert "sell_confirmation_pullback_pct=sell_confirmation_pullback_pct" in source
 
 
+def test_cycle_trading_is_third_run_mode_and_uses_cycle_api():
+    source = inspect.getsource(app.render_backtest_page)
+
+    assert app.RUN_MODES == ["单次回测", "循环交易", "自动寻优"]
+    assert "CycleTradingParams(" in source
+    assert "run_cycle_trading(" in source
+    assert '"买入确认模式"' in source
+    assert '"冷却期（交易日）"' in source
+
+
 def test_optimization_renders_ma_range_controls():
     source = inspect.getsource(app.render_optimization_controls)
 

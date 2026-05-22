@@ -10,6 +10,7 @@ import streamlit as st
 
 from strategy_tool.calculations import annualized_return
 from strategy_tool.backtest import run_backtest, run_decomposition
+from strategy_tool.cycle_trading import run_cycle_trading
 from strategy_tool.config import (
     clear_sync_pause,
     get_tushare_token,
@@ -33,7 +34,7 @@ from strategy_tool.exports import (
     build_sweep_excel_report,
     dataframe_to_csv_bytes,
 )
-from strategy_tool.models import BacktestParams, CostModel, QualityThresholds
+from strategy_tool.models import BacktestParams, CostModel, CycleTradingParams, QualityThresholds
 from strategy_tool.parameter_sweep import (
     MAX_SWEEP_COMBINATIONS,
     build_parameter_grid,
@@ -81,7 +82,7 @@ st.markdown(
 
 
 APP_MIN_DATE = date(1990, 1, 1)
-RUN_MODES = ["单次回测", "自动寻优"]
+RUN_MODES = ["单次回测", "循环交易", "自动寻优"]
 BUY_MA_OPTIONS = ["关闭", "MA5", "MA10", "MA30"]
 
 
@@ -136,6 +137,11 @@ def render_backtest_page() -> None:
         stop_loss_pct = None
         liquidity_amount = 3000.0
         buy_ma_window = None
+        entry_confirm_mode = "strict"
+        observation_years = 3
+        cooling_days = 20
+        max_trades_per_stock = 99
+        max_trades_per_stock_per_year = 99
         use_sell_confirmation = False
         sell_confirmation_ma_window = 10
         sell_confirmation_pullback_pct = 10.0
@@ -147,6 +153,108 @@ def render_backtest_page() -> None:
             trade_end = latest_date
             x_pct = 30.0
             take_profit_pct = 60.0
+        elif run_mode == "循环交易":
+            observation_start = year_start
+            observation_end = year_start
+            st.caption("买入窗口")
+            buy_col1, buy_col2 = st.columns(2)
+            buy_start = _date_input(buy_col1, "买入期开始", year_start, key="cycle_buy_start")
+            buy_end = _date_input(buy_col2, "买入期结束", year_start, key="cycle_buy_end")
+            trade_end = _date_input("交易截止日", latest_date, key="cycle_trade_end")
+            x_pct = st.slider("回撤触发 x%", 5.0, 100.0, 70.0, 5.0, key="cycle_x_pct")
+            observation_years = int(
+                st.number_input(
+                    "滚动观察窗口（年）",
+                    min_value=1,
+                    max_value=20,
+                    value=3,
+                    step=1,
+                    key="cycle_observation_years",
+                )
+            )
+            buy_ma_window = _ma_label_to_window(
+                st.selectbox(
+                    "买入均线确认",
+                    options=["关闭", "MA5", "MA10", "MA30"],
+                    key="cycle_buy_ma_window",
+                )
+            )
+            if buy_ma_window is not None:
+                entry_confirm_mode = {
+                    "严格": "strict",
+                    "宽松": "loose",
+                }[
+                    st.radio(
+                        "买入确认模式",
+                        options=["严格", "宽松"],
+                        horizontal=True,
+                        key="cycle_entry_confirm_mode",
+                    )
+                ]
+            cycle_col1, cycle_col2, cycle_col3 = st.columns(3)
+            cooling_days = int(
+                cycle_col1.number_input(
+                    "冷却期（交易日）",
+                    min_value=0,
+                    value=20,
+                    step=1,
+                    key="cycle_cooling_days",
+                )
+            )
+            max_trades_per_stock = int(
+                cycle_col2.number_input(
+                    "单股最多轮次",
+                    min_value=1,
+                    value=99,
+                    step=1,
+                    key="cycle_max_trades_per_stock",
+                )
+            )
+            max_trades_per_stock_per_year = int(
+                cycle_col3.number_input(
+                    "单股每年最多轮次",
+                    min_value=1,
+                    value=99,
+                    step=1,
+                    key="cycle_max_trades_per_stock_per_year",
+                )
+            )
+            take_profit_pct = st.slider("止盈 y1%", 5.0, 100.0, 60.0, 5.0, key="cycle_take_profit_pct")
+            use_sell_confirmation = st.checkbox("启用止盈后卖出确认", value=False, key="cycle_use_sell_confirmation")
+            if use_sell_confirmation:
+                sell_col1, sell_col2 = st.columns(2)
+                sell_confirmation_ma_window = int(
+                    sell_col1.number_input(
+                        "MA天数",
+                        min_value=1,
+                        value=10,
+                        step=1,
+                        key="cycle_sell_confirmation_ma_window",
+                    )
+                )
+                sell_confirmation_pullback_pct = float(
+                    sell_col2.number_input(
+                        "回落比例%",
+                        min_value=0.1,
+                        max_value=100.0,
+                        value=10.0,
+                        step=1.0,
+                        key="cycle_sell_confirmation_pullback_pct",
+                    )
+                )
+            use_stop = st.checkbox("启用止损 y2%", value=False, key="cycle_use_stop")
+            stop_loss_pct = (
+                st.slider("止损 y2%", 5.0, 80.0, 20.0, 5.0, key="cycle_stop_loss_pct")
+                if use_stop
+                else None
+            )
+            liquidity_amount = st.number_input(
+                "近60日平均成交额阈值（万元）",
+                min_value=0.0,
+                value=3000.0,
+                step=500.0,
+                key="cycle_liquidity_amount",
+            )
         else:
             st.caption("观察期")
             obs_col1, obs_col2 = st.columns(2)
@@ -243,25 +351,46 @@ def render_backtest_page() -> None:
         slippage_bps = st.number_input("滑点 bps", value=5.0, step=1.0)
         run_button_label = {
             "单次回测": "运行回测",
+            "循环交易": "运行循环交易",
             "自动寻优": "运行自动寻优",
         }[run_mode]
         run_clicked = st.button(run_button_label, type="primary", use_container_width=True)
 
-    params = BacktestParams(
-        observation_start=_date_value(observation_start),
-        observation_end=_date_value(observation_end),
-        buy_start=_date_value(buy_start),
-        buy_end=_date_value(buy_end),
-        trade_end=_date_value(trade_end),
-        x_pct=x_pct,
-        take_profit_pct=take_profit_pct,
-        stop_loss_pct=stop_loss_pct,
-        liquidity_amount_yuan=liquidity_amount * 10_000,
-        buy_ma_window=buy_ma_window,
-        use_sell_confirmation=use_sell_confirmation,
-        sell_confirmation_ma_window=sell_confirmation_ma_window,
-        sell_confirmation_pullback_pct=sell_confirmation_pullback_pct,
-    )
+    if run_mode == "循环交易":
+        params = CycleTradingParams(
+            buy_start=_date_value(buy_start),
+            buy_end=_date_value(buy_end),
+            trade_end=_date_value(trade_end),
+            x_pct=x_pct,
+            observation_years=observation_years,
+            buy_ma_window=buy_ma_window,
+            entry_confirm_mode=entry_confirm_mode,
+            cooling_days=cooling_days,
+            max_trades_per_stock=max_trades_per_stock,
+            max_trades_per_stock_per_year=max_trades_per_stock_per_year,
+            take_profit_pct=take_profit_pct,
+            stop_loss_pct=stop_loss_pct,
+            liquidity_amount_yuan=liquidity_amount * 10_000,
+            use_sell_confirmation=use_sell_confirmation,
+            sell_confirmation_ma_window=sell_confirmation_ma_window,
+            sell_confirmation_pullback_pct=sell_confirmation_pullback_pct,
+        )
+    else:
+        params = BacktestParams(
+            observation_start=_date_value(observation_start),
+            observation_end=_date_value(observation_end),
+            buy_start=_date_value(buy_start),
+            buy_end=_date_value(buy_end),
+            trade_end=_date_value(trade_end),
+            x_pct=x_pct,
+            take_profit_pct=take_profit_pct,
+            stop_loss_pct=stop_loss_pct,
+            liquidity_amount_yuan=liquidity_amount * 10_000,
+            buy_ma_window=buy_ma_window,
+            use_sell_confirmation=use_sell_confirmation,
+            sell_confirmation_ma_window=sell_confirmation_ma_window,
+            sell_confirmation_pullback_pct=sell_confirmation_pullback_pct,
+        )
     cost_model = CostModel(
         commission_rate=commission_rate,
         stamp_duty_rate=stamp_duty_rate,
@@ -342,6 +471,20 @@ def render_backtest_page() -> None:
                 st.session_state["single_decomposition"] = decomposition
                 st.session_state["single_params"] = params
                 st.session_state["active_backtest_mode"] = run_mode
+            elif run_mode == "循环交易":
+                bundle = _load_data_for_params(params)
+                result = run_cycle_trading(
+                    bundle,
+                    params,
+                    thresholds,
+                    cost_model,
+                    progress=render_backtest_progress,
+                )
+                progress_bar.progress(1.0, text="循环交易完成")
+                st.session_state["single_result"] = result
+                st.session_state["single_decomposition"] = None
+                st.session_state["single_params"] = params
+                st.session_state["active_backtest_mode"] = run_mode
             else:
                 params_list = _build_optimization_params(params, sweep_inputs)
                 start, end = sweep_date_range(params_list)
@@ -384,7 +527,7 @@ def render_backtest_page() -> None:
             st.error(f"回测失败：{exc}")
 
     active_mode = st.session_state.get("active_backtest_mode")
-    if active_mode == "单次回测":
+    if active_mode in ("单次回测", "循环交易"):
         result = st.session_state.get("single_result")
         decomposition = st.session_state.get("single_decomposition")
         saved_params = st.session_state.get("single_params")
@@ -395,7 +538,7 @@ def render_backtest_page() -> None:
         render_sweep_results()
         return
 
-    st.info("设置参数后点击运行回测。回测统一使用本地 DuckDB 数据。")
+    st.info("设置参数后点击运行。回测统一使用本地 DuckDB 数据。")
 
 
 def render_optimization_controls() -> Dict[str, Any]:
@@ -1827,7 +1970,13 @@ def _load_data_for_params(params: BacktestParams):
 
 
 def _bundle_start_for_params(params: BacktestParams) -> str:
-    start = min(params.observation_start, params.buy_start)
+    if hasattr(params, "observation_start"):
+        start = min(params.observation_start, params.buy_start)
+    else:
+        parsed = pd.to_datetime(params.buy_start) - pd.Timedelta(
+            days=int(getattr(params, "observation_years", 3)) * 365
+        )
+        start = max(parsed.date(), APP_MIN_DATE).strftime("%Y%m%d")
     ma_windows = []
     if params.buy_ma_window:
         ma_windows.append(int(params.buy_ma_window))
@@ -1892,13 +2041,16 @@ def _ma_window_label(value: object) -> str:
 
 def _format_trade_display(trades: pd.DataFrame) -> pd.DataFrame:
     display = rename_columns(trades, TRADE_COLUMN_LABELS)
-    percent_columns = ["毛收益率", "净收益率"]
+    percent_columns = ["毛收益率", "净收益率", "交易收益率"]
     price_columns = [
         "观察期最高价",
+        "滚动观察高",
         "回撤触发价",
         "买入价",
+        "实际买入价",
         "买入日均线",
         "卖出/盯市价",
+        "实际卖出价",
     ]
     money_columns = [
         "买入金额",
@@ -1907,6 +2059,7 @@ def _format_trade_display(trades: pd.DataFrame) -> pd.DataFrame:
         "卖出费用",
         "毛收益",
         "净收益",
+        "交易收益",
         "近60日均成交额",
     ]
     for column in percent_columns:

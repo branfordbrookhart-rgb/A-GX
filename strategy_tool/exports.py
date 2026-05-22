@@ -64,6 +64,27 @@ SWEEP_CONTEXT_COLUMNS = [
     "卖出回落%",
 ]
 
+CYCLE_TRADE_COLUMNS = {
+    "stock_trade_round",
+    "is_repeat_trade",
+    "buy_signal_date",
+    "entry_confirm_date",
+    "entry_confirm_mode",
+    "actual_buy_date",
+    "actual_buy_price",
+    "actual_sell_date",
+    "actual_sell_price",
+    "sell_signal_date",
+    "signal_wait_days",
+    "previous_sell_date",
+    "cooling_start_date",
+    "cooling_end_date",
+    "rolling_observation_high",
+    "exit_type",
+    "trade_return_pct",
+    "trade_profit",
+}
+
 
 def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
     return df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
@@ -110,7 +131,7 @@ def build_excel_report(
         rename_columns(result.funnel, FUNNEL_COLUMN_LABELS).to_excel(
             writer, "信号漏斗", index=False
         )
-        rename_columns(result.trades, TRADE_COLUMN_LABELS).to_excel(
+        rename_columns(result.trades, _trade_column_labels_for_result(result)).to_excel(
             writer, "交易明细", index=False
         )
         rename_columns(result.logs, LOG_COLUMN_LABELS).to_excel(
@@ -139,6 +160,16 @@ def build_excel_report(
             ]
             pd.DataFrame(rows).to_excel(writer, "策略拆解", index=False)
     return output.getvalue()
+
+
+def _trade_column_labels_for_result(result: BacktestResult) -> Mapping[str, str]:
+    if getattr(result, "layer", "") == "cycle":
+        return TRADE_COLUMN_LABELS
+    return {
+        key: value
+        for key, value in TRADE_COLUMN_LABELS.items()
+        if key not in CYCLE_TRADE_COLUMNS
+    }
 
 
 def build_sweep_excel_report(

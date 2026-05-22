@@ -33,6 +33,46 @@ class BacktestParams:
 
 
 @dataclass(frozen=True)
+class CycleTradingParams:
+    buy_start: str
+    buy_end: str
+    trade_end: str
+    x_pct: float = 70.0
+    observation_years: int = 3
+    buy_ma_window: Optional[int] = None
+    entry_confirm_mode: str = "strict"
+    cooling_days: int = 20
+    max_trades_per_stock: int = 99
+    max_trades_per_stock_per_year: int = 99
+    take_profit_pct: float = 20.0
+    stop_loss_pct: Optional[float] = None
+    min_listing_days: int = 250
+    liquidity_window: int = 60
+    liquidity_amount_yuan: float = 30_000_000.0
+    amount_unit: str = "thousand_yuan"
+    exclude_st: bool = True
+    exclude_bj: bool = True
+    use_liquidity_filter: bool = True
+    use_quality_filter: bool = True
+    use_sell_confirmation: bool = False
+    sell_confirmation_ma_window: int = 10
+    sell_confirmation_pullback_pct: float = 10.0
+    limit_tolerance_pct: float = 0.001
+    benchmark_codes: Tuple[str, ...] = ("000300.SH", "000905.SH")
+
+    @property
+    def observation_start(self) -> str:
+        return (
+            pd.to_datetime(str(self.buy_start), format="%Y%m%d")
+            - pd.Timedelta(days=int(self.observation_years) * 365)
+        ).strftime("%Y%m%d")
+
+    @property
+    def observation_end(self) -> str:
+        return pd.to_datetime(str(self.buy_start), format="%Y%m%d").strftime("%Y%m%d")
+
+
+@dataclass(frozen=True)
 class QualityThresholds:
     min_roe: float = 5.0
     min_revenue_yoy: float = -20.0

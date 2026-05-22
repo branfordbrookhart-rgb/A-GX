@@ -4,10 +4,13 @@
 - 所有回答均使用中文。
 
 ## 分支管理
-- 禁止直接修改 main 分支。
-- 新功能/改动统一在 `cuican/` 开头的独立分支上进行。
+- 禁止直接修改、提交、合并、重置、cherry-pick、push、或移动 main 分支。
+- 禁止任何可能影响 main 分支的 Git 操作（包括 fast-forward merge、rebase 到 main、force push 等）。
+- 所有工作必须在 `cuican/` 开头的独立分支上进行，创建 worktree 也必须基于非 main 分支。
+- 不要在 main 分支上执行任何操作，包括 checkout、pull、fetch、stash 等。
 - 不要回滚或覆盖已有的未提交改动。
 - 每次开始工作前先查看 git status 和当前分支。
+- 如果不确定当前分支是否为 main，先检查再操作。
 
 ## 编码规范
 - 只按需求修改指定文件，保持改动最小。

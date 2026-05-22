@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 from strategy_tool import storage
 from strategy_tool import exports
 from strategy_tool.exports import build_excel_report, build_sweep_excel_report
-from strategy_tool.models import BacktestParams, BacktestResult
+from strategy_tool.models import BacktestParams, BacktestResult, CycleTradingParams
 
 
 def test_excel_report_includes_benchmark_sheet(tmp_path, monkeypatch):
@@ -62,6 +62,21 @@ def test_excel_report_warns_when_index_chart_generation_fails(monkeypatch):
 
     with pytest.warns(RuntimeWarning, match="生成指数走势工作表失败"):
         workbook = load_workbook(BytesIO(build_excel_report(result, params=params)))
+
+    assert "基准对比" in workbook.sheetnames
+
+
+def test_excel_report_accepts_cycle_trading_params(monkeypatch):
+    monkeypatch.setattr(exports, "benchmark_report", lambda *_args, **_kwargs: pd.DataFrame())
+    monkeypatch.setattr(exports, "index_daily_prices", lambda *_args, **_kwargs: pd.DataFrame())
+    params = CycleTradingParams(
+        buy_start="20240104",
+        buy_end="20240131",
+        trade_end="20240229",
+        observation_years=3,
+    )
+
+    workbook = load_workbook(BytesIO(build_excel_report(_result("000001.SZ", 0.10), params=params)))
 
     assert "基准对比" in workbook.sheetnames
 
