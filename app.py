@@ -37,6 +37,7 @@ from strategy_tool.exports import (
 from strategy_tool.models import BacktestParams, CostModel, CycleTradingParams, QualityThresholds
 from strategy_tool.parameter_sweep import (
     MAX_SWEEP_COMBINATIONS,
+    ParameterSweepError,
     build_parameter_grid,
     build_range_values,
     build_rolling_date_scenarios,
@@ -131,6 +132,18 @@ def render_backtest_page() -> None:
     with st.sidebar:
         st.header("回测参数")
         run_mode = st.selectbox("回测模式", RUN_MODES)
+        process_count = 1
+        if run_mode in ("循环交易", "自动寻优"):
+            process_count = int(
+                st.selectbox(
+                    "并行进程数",
+                    options=[1, 2, 3, 4],
+                    index=1,
+                    key=f"{run_mode}_process_count",
+                )
+            )
+            if run_mode == "自动寻优":
+                st.caption("自动寻优使用多进程时，每个进程都会持有区间数据；长区间建议从 1 或 2 开始。")
         latest_date = date.today()
         year_start = date(latest_date.year, 1, 1)
         use_stop = False
@@ -479,6 +492,7 @@ def render_backtest_page() -> None:
                     thresholds,
                     cost_model,
                     progress=render_backtest_progress,
+                    process_count=process_count,
                 )
                 progress_bar.progress(1.0, text="循环交易完成")
                 st.session_state["single_result"] = result
@@ -496,6 +510,7 @@ def render_backtest_page() -> None:
                     thresholds,
                     cost_model,
                     progress=render_backtest_progress,
+                    process_count=process_count,
                 )
                 params_by_id = {
                     index: item for index, item in enumerate(params_list, start=1)

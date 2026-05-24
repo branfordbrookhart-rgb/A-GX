@@ -1,4 +1,6 @@
 import pandas as pd
+from pandas.testing import assert_frame_equal
+import pytest
 
 from strategy_tool import CycleTradingParams, DataBundle, run_cycle_trading
 import strategy_tool.backtest as backtest
@@ -53,6 +55,17 @@ def test_cycle_state_machine_reads_precomputed_observation_features(monkeypatch)
     result = run_cycle_trading(bundle, params, thresholds=_no_quality_thresholds())
 
     assert not result.trades.empty
+
+
+def test_cycle_returns_no_data_result_when_price_bundle_is_empty():
+    result = run_cycle_trading(
+        DataBundle.empty(),
+        _params(),
+        thresholds=_no_quality_thresholds(),
+    )
+
+    assert result.trades.empty
+    assert result.logs.iloc[0]["reason"] == "没有价格数据"
 
 
 def test_cycle_uses_prior_days_for_rolling_observation_high_and_buys_next_open():
@@ -310,6 +323,50 @@ def test_cycle_params_expose_compat_observation_window():
     assert params.observation_end == "20240104"
 
 
+def test_cycle_parallel_execution_matches_serial_result_and_reports_progress():
+    bundle = _two_stock_cycle_bundle()
+    params = _params(
+        buy_start="20230104",
+        buy_end="20230105",
+        trade_end="20230106",
+        take_profit_pct=100,
+    )
+    events = []
+
+    serial = run_cycle_trading(
+        bundle,
+        params,
+        thresholds=_no_quality_thresholds(),
+        process_count=1,
+    )
+    parallel = run_cycle_trading(
+        bundle,
+        params,
+        thresholds=_no_quality_thresholds(),
+        progress=events.append,
+        process_count=2,
+    )
+
+    assert_frame_equal(parallel.trades, serial.trades)
+    assert_frame_equal(parallel.signals, serial.signals)
+    assert_frame_equal(parallel.funnel, serial.funnel)
+    assert_frame_equal(parallel.equity_curve, serial.equity_curve)
+    assert parallel.metrics == serial.metrics
+    progress = [event for event in events if event.get("sub_total")]
+    assert progress[-1]["sub_completed"] == progress[-1]["sub_total"] == 2
+
+
+@pytest.mark.parametrize("process_count", [0, 5])
+def test_cycle_rejects_invalid_process_count(process_count):
+    with pytest.raises(ValueError, match="process_count"):
+        run_cycle_trading(
+            _cycle_bundle([10, 20, 14, 17]),
+            _params(),
+            thresholds=_no_quality_thresholds(),
+            process_count=process_count,
+        )
+
+
 def test_cycle_exit_no_confirmation_open_above_take_price():
     """未启用确认模式，open_adj > take_price，退出价应为 open_adj"""
     prices = pd.DataFrame([
@@ -453,6 +510,25 @@ def _cycle_bundle(closes):
     return DataBundle(
         prices=pd.DataFrame(prices),
         stock_basic=stock_basic,
+        daily_basic=pd.DataFrame(),
+        fina_indicator=pd.DataFrame(),
+        income=pd.DataFrame(),
+        balancesheet=pd.DataFrame(),
+        cashflow=pd.DataFrame(),
+    )
+
+
+def _two_stock_cycle_bundle():
+    first = _cycle_bundle([10, 20, 14, 17, 18])
+    second_prices = first.prices.copy()
+    second_prices["ts_code"] = "000002.SZ"
+    second_prices[["open", "high", "low", "close", "pre_close", "up_limit", "down_limit"]] *= 2
+    second_stock = first.stock_basic.copy()
+    second_stock["ts_code"] = "000002.SZ"
+    second_stock["name"] = "双倍样本"
+    return DataBundle(
+        prices=pd.concat([first.prices, second_prices], ignore_index=True),
+        stock_basic=pd.concat([first.stock_basic, second_stock], ignore_index=True),
         daily_basic=pd.DataFrame(),
         fina_indicator=pd.DataFrame(),
         income=pd.DataFrame(),

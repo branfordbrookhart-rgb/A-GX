@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Callable, Iterable, Optional
 
@@ -11,6 +12,9 @@ from .models import BacktestParams, BacktestResult, CostModel, DataBundle, Quali
 
 MAX_SWEEP_COMBINATIONS = 200
 ProgressCallback = Callable[[dict], None]
+_SWEEP_WORKER_DATA: Optional[DataBundle] = None
+_SWEEP_WORKER_THRESHOLDS: Optional[QualityThresholds] = None
+_SWEEP_WORKER_COST_MODEL: Optional[CostModel] = None
 
 
 class ParameterSweepError(ValueError):
@@ -170,7 +174,20 @@ def run_parameter_sweep(
     *,
     progress: Optional[ProgressCallback] = None,
     start_run_id: int = 1,
+    process_count: int = 1,
 ) -> tuple[pd.DataFrame, dict[int, BacktestResult]]:
+    _validate_process_count(process_count)
+    if process_count > 1:
+        return _run_parameter_sweep_parallel(
+            data,
+            params_list,
+            thresholds,
+            cost_model,
+            progress=progress,
+            start_run_id=start_run_id,
+            process_count=process_count,
+        )
+
     rows = []
     results: dict[int, BacktestResult] = {}
     total = len(params_list)
@@ -183,6 +200,78 @@ def run_parameter_sweep(
         _emit_progress(progress, "参数组合回测", offset + 1, total, item=f"第 {run_id} 组")
     summary = pd.DataFrame(rows)
     return summary, results
+
+
+def _run_parameter_sweep_parallel(
+    data: DataBundle,
+    params_list: list[BacktestParams],
+    thresholds: QualityThresholds,
+    cost_model: CostModel,
+    *,
+    progress: Optional[ProgressCallback],
+    start_run_id: int,
+    process_count: int,
+) -> tuple[pd.DataFrame, dict[int, BacktestResult]]:
+    total = len(params_list)
+    rows_by_id: dict[int, dict[str, object]] = {}
+    results: dict[int, BacktestResult] = {}
+    _emit_progress(progress, "参数组合回测", 0, total)
+    with ProcessPoolExecutor(
+        max_workers=process_count,
+        initializer=_initialize_sweep_worker,
+        initargs=(data, thresholds, cost_model),
+    ) as executor:
+        futures = {
+            executor.submit(_run_sweep_worker, start_run_id + offset, params): start_run_id + offset
+            for offset, params in enumerate(params_list)
+        }
+        completed = 0
+        for future in as_completed(futures):
+            run_id, row, result = future.result()
+            rows_by_id[run_id] = row
+            results[run_id] = result
+            completed += 1
+            _emit_progress(progress, "参数组合回测", completed, total, item=f"第 {run_id} 组")
+    ordered_ids = sorted(results)
+    return pd.DataFrame([rows_by_id[run_id] for run_id in ordered_ids]), {
+        run_id: results[run_id] for run_id in ordered_ids
+    }
+
+
+def _initialize_sweep_worker(
+    data: DataBundle,
+    thresholds: QualityThresholds,
+    cost_model: CostModel,
+) -> None:
+    global _SWEEP_WORKER_DATA, _SWEEP_WORKER_THRESHOLDS, _SWEEP_WORKER_COST_MODEL
+    _SWEEP_WORKER_DATA = data
+    _SWEEP_WORKER_THRESHOLDS = thresholds
+    _SWEEP_WORKER_COST_MODEL = cost_model
+
+
+def _run_sweep_worker(
+    run_id: int,
+    params: BacktestParams,
+) -> tuple[int, dict[str, object], BacktestResult]:
+    if (
+        _SWEEP_WORKER_DATA is None
+        or _SWEEP_WORKER_THRESHOLDS is None
+        or _SWEEP_WORKER_COST_MODEL is None
+    ):
+        raise RuntimeError("parameter sweep worker has not been initialized")
+    result = run_backtest(
+        _SWEEP_WORKER_DATA,
+        params,
+        _SWEEP_WORKER_THRESHOLDS,
+        _SWEEP_WORKER_COST_MODEL,
+        layer="full",
+    )
+    return run_id, summarize_sweep_result(run_id, params, result), result
+
+
+def _validate_process_count(process_count: int) -> None:
+    if process_count not in (1, 2, 3, 4):
+        raise ValueError("process_count must be one of 1, 2, 3, 4")
 
 
 def summarize_sweep_result(

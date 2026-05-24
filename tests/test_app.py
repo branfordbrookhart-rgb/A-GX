@@ -3,6 +3,7 @@ import inspect
 import app
 from app import _format_sweep_summary, _sweep_option_label, resolve_base_parameter_values
 import pandas as pd
+from strategy_tool.parameter_sweep import ParameterSweepError
 
 
 def test_resolve_base_parameter_values_keeps_single_run_sidebar_values():
@@ -98,6 +99,20 @@ def test_cycle_trading_is_third_run_mode_and_uses_cycle_api():
     assert "run_cycle_trading(" in source
     assert '"买入确认模式"' in source
     assert '"冷却期（交易日）"' in source
+
+
+def test_parallel_process_control_is_wired_to_cycle_and_optimization_only():
+    source = inspect.getsource(app.render_backtest_page)
+
+    assert '"并行进程数"' in source
+    assert "options=[1, 2, 3, 4]" in source
+    assert "index=1" in source
+    assert source.count("process_count=process_count") == 2
+    assert '"自动寻优使用多进程时' in source
+
+
+def test_parameter_sweep_error_is_available_to_page_exception_handler():
+    assert app.ParameterSweepError is ParameterSweepError
 
 
 def test_optimization_renders_ma_range_controls():

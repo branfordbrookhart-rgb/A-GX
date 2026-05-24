@@ -47,7 +47,7 @@ def test_fetch_frame_with_retry_returns_error_after_retries(monkeypatch):
     assert calls["count"] == 2
 
 
-def test_fetch_daily_bundle_skips_completed_stock_and_date(monkeypatch):
+def test_fetch_daily_bundle_skips_completed_dates(monkeypatch):
     class FakePro:
         def __init__(self):
             self.daily_calls = []
@@ -61,35 +61,35 @@ def test_fetch_daily_bundle_skips_completed_stock_and_date(monkeypatch):
                 ]
             )
 
-        def daily(self, ts_code, start_date, end_date):
-            self.daily_calls.append(ts_code)
+        def daily(self, trade_date):
+            self.daily_calls.append(trade_date)
             return pd.DataFrame(
                 [
                     {
-                        "ts_code": ts_code,
-                        "trade_date": "20240102",
+                        "ts_code": "000002.SZ",
+                        "trade_date": trade_date,
                         "close": 10.0,
                     }
                 ]
             )
 
-        def adj_factor(self, ts_code, start_date, end_date):
+        def adj_factor(self, ts_code, trade_date):
             return pd.DataFrame(
                 [
                     {
-                        "ts_code": ts_code,
-                        "trade_date": "20240102",
+                        "ts_code": "000002.SZ",
+                        "trade_date": trade_date,
                         "adj_factor": 1.0,
                     }
                 ]
             )
 
-        def stk_limit(self, ts_code, start_date, end_date):
+        def stk_limit(self, trade_date):
             return pd.DataFrame(
                 [
                     {
-                        "ts_code": ts_code,
-                        "trade_date": "20240102",
+                        "ts_code": "000002.SZ",
+                        "trade_date": trade_date,
                         "up_limit": 11.0,
                         "down_limit": 9.0,
                     }
@@ -114,12 +114,9 @@ def test_fetch_daily_bundle_skips_completed_stock_and_date(monkeypatch):
 
     monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: fake_pro)
     monkeypatch.setattr(
-        tushare_client, "_stock_codes", lambda token=None: ["000001.SZ", "000002.SZ"]
-    )
-    monkeypatch.setattr(
         tushare_client,
-        "completed_price_codes_from_existing_data",
-        lambda *args, **kwargs: {"000001.SZ"},
+        "completed_price_dates_from_existing_data",
+        lambda *args, **kwargs: {"20240102"},
     )
     monkeypatch.setattr(
         tushare_client,
@@ -146,20 +143,20 @@ def test_fetch_daily_bundle_skips_completed_stock_and_date(monkeypatch):
         "20240102", "20240103", progress=progress_events.append
     )
 
-    assert fake_pro.daily_calls == ["000002.SZ"]
+    assert fake_pro.daily_calls == ["20240103"]
     assert fake_pro.daily_basic_calls == ["20240103"]
     assert result["skipped_prices"] == 1
     assert result["skipped_daily_basic"] == 1
     assert result["skipped_total"] == 2
     assert result["active_total"] == 2
     assert result["active_completed"] == 2
-    assert progress_rows[0][0:2] == ("prices", "000002.SZ")
+    assert progress_rows[0][0:2] == ("prices", "20240103")
     assert progress_rows[1][0:2] == ("daily_basic", "20240103")
     assert progress_events[0]["active_total"] == 2
     assert progress_events[-1]["active_remaining"] == 0
 
 
-def test_fetch_daily_bundle_does_not_skip_incomplete_existing_stock(monkeypatch):
+def test_fetch_daily_bundle_does_not_skip_incomplete_existing_date(monkeypatch):
     class FakePro:
         def __init__(self):
             self.daily_calls = []
@@ -173,20 +170,20 @@ def test_fetch_daily_bundle_does_not_skip_incomplete_existing_stock(monkeypatch)
                 ]
             )
 
-        def daily(self, ts_code, start_date, end_date):
-            self.daily_calls.append(ts_code)
+        def daily(self, trade_date):
+            self.daily_calls.append(trade_date)
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "close": 10.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "close": 10.0}]
             )
 
-        def adj_factor(self, ts_code, start_date, end_date):
+        def adj_factor(self, ts_code, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "adj_factor": 1.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "adj_factor": 1.0}]
             )
 
-        def stk_limit(self, ts_code, start_date, end_date):
+        def stk_limit(self, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "up_limit": 11.0, "down_limit": 9.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "up_limit": 11.0, "down_limit": 9.0}]
             )
 
         def daily_basic(self, ts_code, trade_date):
@@ -197,10 +194,9 @@ def test_fetch_daily_bundle_does_not_skip_incomplete_existing_stock(monkeypatch)
 
     fake_pro = FakePro()
     monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: fake_pro)
-    monkeypatch.setattr(tushare_client, "_stock_codes", lambda token=None: ["000001.SZ"])
     monkeypatch.setattr(
         tushare_client,
-        "completed_price_codes_from_existing_data",
+        "completed_price_dates_from_existing_data",
         lambda *args, **kwargs: set(),
     )
     monkeypatch.setattr(
@@ -222,7 +218,7 @@ def test_fetch_daily_bundle_does_not_skip_incomplete_existing_stock(monkeypatch)
 
     result = tushare_client.fetch_daily_bundle("20240102", "20240103")
 
-    assert fake_pro.daily_calls == ["000001.SZ"]
+    assert fake_pro.daily_calls == ["20240102", "20240103"]
     assert fake_pro.daily_basic_calls == ["20240102", "20240103"]
     assert result["skipped_total"] == 0
 
@@ -238,20 +234,20 @@ def test_fetch_daily_bundle_skips_when_existing_coverage_is_complete_without_syn
         def trade_cal(self, **kwargs):
             return pd.DataFrame([{"cal_date": "20240102"}])
 
-        def daily(self, ts_code, start_date, end_date):
-            self.daily_calls.append(ts_code)
+        def daily(self, trade_date):
+            self.daily_calls.append(trade_date)
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "close": 10.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "close": 10.0}]
             )
 
-        def adj_factor(self, ts_code, start_date, end_date):
+        def adj_factor(self, ts_code, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "adj_factor": 1.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "adj_factor": 1.0}]
             )
 
-        def stk_limit(self, ts_code, start_date, end_date):
+        def stk_limit(self, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "up_limit": 11.0, "down_limit": 9.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "up_limit": 11.0, "down_limit": 9.0}]
             )
 
         def daily_basic(self, ts_code, trade_date):
@@ -261,11 +257,10 @@ def test_fetch_daily_bundle_skips_when_existing_coverage_is_complete_without_syn
             )
 
     monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: FakePro())
-    monkeypatch.setattr(tushare_client, "_stock_codes", lambda token=None: ["000001.SZ"])
     monkeypatch.setattr(
         tushare_client,
-        "completed_price_codes_from_existing_data",
-        lambda *args, **kwargs: {"000001.SZ"},
+        "completed_price_dates_from_existing_data",
+        lambda *args, **kwargs: {"20240102"},
     )
     monkeypatch.setattr(
         tushare_client,
@@ -305,20 +300,20 @@ def test_fetch_daily_bundle_resumes_from_successful_sync_progress_with_rows(monk
                 ]
             )
 
-        def daily(self, ts_code, start_date, end_date):
-            self.daily_calls.append(ts_code)
+        def daily(self, trade_date):
+            self.daily_calls.append(trade_date)
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "close": 10.0}]
+                [{"ts_code": "000003.SZ", "trade_date": trade_date, "close": 10.0}]
             )
 
-        def adj_factor(self, ts_code, start_date, end_date):
+        def adj_factor(self, ts_code, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "adj_factor": 1.0}]
+                [{"ts_code": "000003.SZ", "trade_date": trade_date, "adj_factor": 1.0}]
             )
 
-        def stk_limit(self, ts_code, start_date, end_date):
+        def stk_limit(self, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "up_limit": 11.0, "down_limit": 9.0}]
+                [{"ts_code": "000003.SZ", "trade_date": trade_date, "up_limit": 11.0, "down_limit": 9.0}]
             )
 
         def daily_basic(self, ts_code, trade_date):
@@ -330,12 +325,7 @@ def test_fetch_daily_bundle_resumes_from_successful_sync_progress_with_rows(monk
     monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: FakePro())
     monkeypatch.setattr(
         tushare_client,
-        "_stock_codes",
-        lambda token=None: ["000001.SZ", "000002.SZ", "000003.SZ"],
-    )
-    monkeypatch.setattr(
-        tushare_client,
-        "completed_price_codes_from_existing_data",
+        "completed_price_dates_from_existing_data",
         lambda *args, **kwargs: set(),
     )
     monkeypatch.setattr(
@@ -346,7 +336,7 @@ def test_fetch_daily_bundle_resumes_from_successful_sync_progress_with_rows(monk
     monkeypatch.setattr(
         tushare_client,
         "completed_sync_items_with_rows",
-        lambda module, *args: {"000001.SZ", "000002.SZ"} if module == "prices" else {"20240102"},
+        lambda module, *args: {"20240102"} if module == "prices" else {"20240102"},
     )
     monkeypatch.setattr(tushare_client, "failed_sync_items", lambda *args: set())
     monkeypatch.setattr(tushare_client, "incomplete_sync_items", lambda *args: set())
@@ -357,7 +347,7 @@ def test_fetch_daily_bundle_resumes_from_successful_sync_progress_with_rows(monk
 
     result = tushare_client.fetch_daily_bundle("20240102", "20240103")
 
-    assert result["skipped_prices"] == 2
+    assert result["skipped_prices"] == 1
     assert result["skipped_daily_basic"] == 1
     assert result["active_total"] == 2
 
@@ -403,19 +393,19 @@ def test_fetch_daily_bundle_reports_remaining_gap_counts(monkeypatch):
         def trade_cal(self, **kwargs):
             return pd.DataFrame([{"cal_date": "20240102"}])
 
-        def daily(self, ts_code, start_date, end_date):
+        def daily(self, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "close": 10.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "close": 10.0}]
             )
 
-        def adj_factor(self, ts_code, start_date, end_date):
+        def adj_factor(self, ts_code, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "adj_factor": 1.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "adj_factor": 1.0}]
             )
 
-        def stk_limit(self, ts_code, start_date, end_date):
+        def stk_limit(self, trade_date):
             return pd.DataFrame(
-                [{"ts_code": ts_code, "trade_date": "20240102", "up_limit": 11.0, "down_limit": 9.0}]
+                [{"ts_code": "000001.SZ", "trade_date": trade_date, "up_limit": 11.0, "down_limit": 9.0}]
             )
 
         def daily_basic(self, ts_code, trade_date):
@@ -434,11 +424,10 @@ def test_fetch_daily_bundle_reports_remaining_gap_counts(monkeypatch):
         }
 
     monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: FakePro())
-    monkeypatch.setattr(tushare_client, "_stock_codes", lambda token=None: ["000001.SZ"])
     monkeypatch.setattr(
         tushare_client,
-        "completed_price_codes_from_existing_data",
-        lambda *args, **kwargs: {"000001.SZ"},
+        "completed_price_dates_from_existing_data",
+        lambda *args, **kwargs: {"20240102"},
     )
     monkeypatch.setattr(
         tushare_client,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Dict, Optional
 
@@ -44,17 +45,19 @@ def run_cycle_trading(
     thresholds: Optional[QualityThresholds] = None,
     cost_model: Optional[CostModel] = None,
     progress: Optional[ProgressCallback] = None,
+    process_count: int = 1,
 ) -> BacktestResult:
     thresholds = thresholds or QualityThresholds()
     cost_model = cost_model or CostModel()
+    _validate_process_count(process_count)
     _validate_params(params)
 
     _emit_backtest_progress(progress, "整理行情数据", 0, 8)
     compat_params = _compat_backtest_params(params)
     prices = _prepare_price_frame(data.prices, compat_params)
-    stock_basic = _prepare_stock_basic(data.stock_basic, prices)
     if prices.empty:
         return _cycle_result(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), params, "没有价格数据")
+    stock_basic = _prepare_stock_basic(data.stock_basic, prices)
 
     _emit_backtest_progress(progress, "基础股票池", 1, 8)
     universe_params = BacktestParams(
@@ -89,44 +92,61 @@ def run_cycle_trading(
     trades: list[Dict[str, object]] = []
     signal_rows: list[pd.DataFrame] = []
     total = len(universe)
-    quality_cache = _CycleQualityCache.from_data(data) if params.use_quality_filter else None
-    price_groups = {
-        str(ts_code): group.reset_index(drop=True)
-        for ts_code, group in prices[prices["ts_code"].isin(universe)].groupby("ts_code", sort=False)
-    }
-    stock_info_by_code = {
-        str(row["ts_code"]): row
-        for row in stock_basic[stock_basic["ts_code"].isin(universe)].to_dict("records")
-    }
-    for index, ts_code in enumerate(universe, start=1):
-        if index == 1 or index == total or index % 25 == 0:
-            _emit_backtest_progress(
-                progress,
-                "循环状态机",
-                2,
-                8,
-                sub_completed=index,
-                sub_total=total,
-                item=ts_code,
+    if process_count == 1:
+        quality_cache = _CycleQualityCache.from_data(data) if params.use_quality_filter else None
+        price_groups = {
+            str(ts_code): group.reset_index(drop=True)
+            for ts_code, group in prices[prices["ts_code"].isin(universe)].groupby("ts_code", sort=False)
+        }
+        stock_info_by_code = {
+            str(row["ts_code"]): row
+            for row in stock_basic[stock_basic["ts_code"].isin(universe)].to_dict("records")
+        }
+        for index, ts_code in enumerate(universe, start=1):
+            if index == 1 or index == total or index % 25 == 0:
+                _emit_backtest_progress(
+                    progress,
+                    "循环状态机",
+                    2,
+                    8,
+                    sub_completed=index,
+                    sub_total=total,
+                    item=ts_code,
+                )
+            stock_prices = price_groups.get(str(ts_code))
+            if stock_prices is None or stock_prices.empty:
+                continue
+            stock_info = stock_info_by_code.get(str(ts_code))
+            if stock_info is None:
+                continue
+            stock_trades, stock_signals = _run_stock_state_machine(
+                stock_prices=stock_prices,
+                stock_info=pd.Series(stock_info),
+                all_prices=prices,
+                data=data,
+                params=params,
+                thresholds=thresholds,
+                cost_model=cost_model,
+                quality_cache=quality_cache,
             )
-        stock_prices = price_groups.get(str(ts_code))
-        if stock_prices is None or stock_prices.empty:
-            continue
-        stock_info = stock_info_by_code.get(str(ts_code))
-        if stock_info is None:
-            continue
-        stock_trades, stock_signals = _run_stock_state_machine(
-            stock_prices=stock_prices,
-            stock_info=pd.Series(stock_info),
-            all_prices=prices,
+            trades.extend(stock_trades)
+            signal_rows.extend(stock_signals)
+    else:
+        results_by_code = _run_cycle_parallel(
+            universe=universe,
+            prices=prices,
+            stock_basic=stock_basic,
             data=data,
             params=params,
             thresholds=thresholds,
             cost_model=cost_model,
-            quality_cache=quality_cache,
+            process_count=process_count,
+            progress=progress,
         )
-        trades.extend(stock_trades)
-        signal_rows.extend(stock_signals)
+        for ts_code in universe:
+            stock_trades, stock_signals = results_by_code.get(str(ts_code), ([], []))
+            trades.extend(stock_trades)
+            signal_rows.extend(stock_signals)
 
     signals = (
         pd.concat(signal_rows, ignore_index=True)
@@ -155,6 +175,110 @@ def run_cycle_trading(
         metrics=metrics,
         equity_curve=equity_curve,
     )
+
+
+def _run_cycle_parallel(
+    *,
+    universe: list[str],
+    prices: pd.DataFrame,
+    stock_basic: pd.DataFrame,
+    data: DataBundle,
+    params: CycleTradingParams,
+    thresholds: QualityThresholds,
+    cost_model: CostModel,
+    process_count: int,
+    progress: Optional[ProgressCallback],
+) -> dict[str, tuple[list[Dict[str, object]], list[pd.DataFrame]]]:
+    batch_count = min(len(universe), process_count * 4)
+    batches = [universe[index::batch_count] for index in range(batch_count)]
+    tasks = [
+        (
+            batch,
+            _cycle_batch_data(batch, prices, stock_basic, data),
+            params,
+            thresholds,
+            cost_model,
+        )
+        for batch in batches
+        if batch
+    ]
+    completed = 0
+    results_by_code: dict[str, tuple[list[Dict[str, object]], list[pd.DataFrame]]] = {}
+    with ProcessPoolExecutor(max_workers=process_count) as executor:
+        futures = [executor.submit(_run_cycle_batch, *task) for task in tasks]
+        for future in as_completed(futures):
+            batch_results, processed_count = future.result()
+            results_by_code.update(batch_results)
+            completed += processed_count
+            _emit_backtest_progress(
+                progress,
+                "循环状态机",
+                2,
+                8,
+                sub_completed=completed,
+                sub_total=len(universe),
+                item="批次完成",
+            )
+    return results_by_code
+
+
+def _cycle_batch_data(
+    batch: list[str],
+    prices: pd.DataFrame,
+    stock_basic: pd.DataFrame,
+    data: DataBundle,
+) -> DataBundle:
+    codes = set(batch)
+
+    def subset(frame: pd.DataFrame) -> pd.DataFrame:
+        if frame is None or frame.empty or "ts_code" not in frame.columns:
+            return pd.DataFrame() if frame is None else frame.iloc[0:0].copy()
+        return frame[frame["ts_code"].astype(str).isin(codes)].copy()
+
+    return DataBundle(
+        prices=subset(prices),
+        stock_basic=subset(stock_basic),
+        daily_basic=subset(data.daily_basic),
+        fina_indicator=subset(data.fina_indicator),
+        income=subset(data.income),
+        balancesheet=pd.DataFrame(),
+        cashflow=pd.DataFrame(),
+    )
+
+
+def _run_cycle_batch(
+    batch: list[str],
+    data: DataBundle,
+    params: CycleTradingParams,
+    thresholds: QualityThresholds,
+    cost_model: CostModel,
+) -> tuple[dict[str, tuple[list[Dict[str, object]], list[pd.DataFrame]]], int]:
+    quality_cache = _CycleQualityCache.from_data(data) if params.use_quality_filter else None
+    price_groups = {
+        str(ts_code): group.reset_index(drop=True)
+        for ts_code, group in data.prices.groupby("ts_code", sort=False)
+    }
+    stock_info_by_code = {
+        str(row["ts_code"]): row for row in data.stock_basic.to_dict("records")
+    }
+    results: dict[str, tuple[list[Dict[str, object]], list[pd.DataFrame]]] = {}
+    for ts_code in batch:
+        stock_prices = price_groups.get(str(ts_code))
+        stock_info = stock_info_by_code.get(str(ts_code))
+        if stock_prices is None or stock_prices.empty or stock_info is None:
+            results[str(ts_code)] = ([], [])
+            continue
+        results[str(ts_code)] = _run_stock_state_machine(
+            stock_prices=stock_prices,
+            stock_info=pd.Series(stock_info),
+            all_prices=data.prices,
+            data=data,
+            params=params,
+            thresholds=thresholds,
+            cost_model=cost_model,
+            quality_cache=quality_cache,
+        )
+    return results, len(batch)
 
 
 def _run_stock_state_machine(
@@ -912,3 +1036,8 @@ def _validate_params(params: CycleTradingParams) -> None:
         raise ValueError("max_trades_per_stock must be positive")
     if params.max_trades_per_stock_per_year <= 0:
         raise ValueError("max_trades_per_stock_per_year must be positive")
+
+
+def _validate_process_count(process_count: int) -> None:
+    if process_count not in (1, 2, 3, 4):
+        raise ValueError("process_count must be one of 1, 2, 3, 4")
