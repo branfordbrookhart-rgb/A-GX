@@ -101,6 +101,22 @@ def test_cycle_trading_is_third_run_mode_and_uses_cycle_api():
     assert '"冷却期（交易日）"' in source
 
 
+def test_results_explain_dynamic_eligibility_and_cycle_funnel_units():
+    backtest_source = inspect.getsource(app.render_backtest_page)
+    results_source = inspect.getsource(app.render_results)
+
+    assert "上市满 250 天按候选买入日动态判断" in backtest_source
+    assert "资格阶段及以前按股票数统计" in results_source
+    assert "历史名称未同步" in results_source
+
+
+def test_data_page_exposes_historical_name_sync():
+    source = inspect.getsource(app.render_data_page)
+
+    assert "同步历史名称" in source
+    assert "fetch_stock_namechanges" in source
+
+
 def test_parallel_process_control_is_wired_to_cycle_and_optimization_only():
     source = inspect.getsource(app.render_backtest_page)
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 import pandas as pd
@@ -122,6 +122,8 @@ class DataBundle:
     income: pd.DataFrame
     balancesheet: pd.DataFrame
     cashflow: pd.DataFrame
+    namechange: pd.DataFrame = field(default_factory=pd.DataFrame)
+    historical_name_complete: bool = False
 
     @classmethod
     def empty(cls) -> "DataBundle":
@@ -134,6 +136,8 @@ class DataBundle:
             income=empty.copy(),
             balancesheet=empty.copy(),
             cashflow=empty.copy(),
+            namechange=empty.copy(),
+            historical_name_complete=False,
         )
 
 
@@ -147,3 +151,4 @@ class BacktestResult:
     logs: pd.DataFrame
     metrics: Dict[str, float]
     equity_curve: pd.DataFrame
+    methodology: Dict[str, object] = field(default_factory=dict)

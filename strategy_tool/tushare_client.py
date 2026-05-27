@@ -202,13 +202,79 @@ def _fetch_frame_with_retry(
 
 def fetch_stock_basic(token: Optional[str] = None) -> int:
     pro = _pro_api(token)
-    df = pro.stock_basic(
-        exchange="",
-        list_status="L",
-        fields="ts_code,symbol,name,area,industry,market,list_date,list_status",
-    )
+    frames = [
+        pro.stock_basic(
+            exchange="",
+            list_status=status,
+            fields="ts_code,symbol,name,area,industry,market,list_date,delist_date,list_status",
+        )
+        for status in ("L", "D", "P")
+    ]
+    df = pd.concat([frame for frame in frames if frame is not None and not frame.empty], ignore_index=True) if any(
+        frame is not None and not frame.empty for frame in frames
+    ) else pd.DataFrame()
     count = upsert_table("stock_basic", df, ["ts_code"])
     append_update_log("stock_basic", "", "", count)
+    return count
+
+
+def fetch_stock_namechanges(
+    start_date: str,
+    end_date: str,
+    token: Optional[str] = None,
+    progress: Optional[ProgressCallback] = None,
+    resume: bool = True,
+) -> int:
+    pro = _pro_api(token)
+    codes = _stock_codes(token)
+    completed = completed_sync_items("namechange", start_date, end_date) if resume else set()
+    count = 0
+    for index, ts_code in enumerate(codes, start=1):
+        if ts_code in completed:
+            _emit_progress(
+                progress,
+                phase="namechange",
+                phase_label="历史名称",
+                action="skipped",
+                item=ts_code,
+                completed=index,
+                total=len(codes),
+                namechange=count,
+            )
+            continue
+        df, error = _fetch_frame_with_retry(
+            lambda ts_code=ts_code: pro.namechange(ts_code=ts_code),
+            "namechange",
+            ts_code,
+            progress,
+            index - 1,
+            len(codes),
+        )
+        if error:
+            record_sync_progress("namechange", ts_code, start_date, end_date, 0, "failed", error)
+            raise RuntimeError(error)
+        count += upsert_table("namechange", df, ["ts_code", "start_date", "name"])
+        record_sync_progress("namechange", ts_code, start_date, end_date, len(df), "success", "")
+        _emit_progress(
+            progress,
+            phase="namechange",
+            phase_label="历史名称",
+            action="completed",
+            item=ts_code,
+            completed=index,
+            total=len(codes),
+            namechange=count,
+        )
+    append_update_log("namechange", start_date, end_date, count)
+    _emit_progress(
+        progress,
+        phase="done",
+        phase_label="历史名称同步完成",
+        action="completed",
+        completed=len(codes),
+        total=len(codes),
+        namechange=count,
+    )
     return count
 
 

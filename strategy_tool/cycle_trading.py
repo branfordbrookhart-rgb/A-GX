@@ -10,8 +10,10 @@ import pandas as pd
 from .backtest import (
     ProgressCallback,
     _add_quality_snapshot,
+    _add_point_in_time_eligibility,
     _apply_sequential_filters,
     _build_basic_universe,
+    _build_qualification_universe,
     _build_equity_curve,
     _build_funnel,
     _build_logs,
@@ -56,7 +58,10 @@ def run_cycle_trading(
     compat_params = _compat_backtest_params(params)
     prices = _prepare_price_frame(data.prices, compat_params)
     if prices.empty:
-        return _cycle_result(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), params, "没有价格数据")
+        return _cycle_result(
+            pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), params, "没有价格数据",
+            bool(data.historical_name_complete),
+        )
     stock_basic = _prepare_stock_basic(data.stock_basic, prices)
 
     _emit_backtest_progress(progress, "基础股票池", 1, 8)
@@ -85,8 +90,29 @@ def run_cycle_trading(
         benchmark_codes=compat_params.benchmark_codes,
     )
     universe, basic_rejections = _build_basic_universe(stock_basic, prices, universe_params)
-    if not universe:
-        return _cycle_result(pd.DataFrame(), pd.DataFrame(), basic_rejections, params)
+    static_basic_count = len(universe)
+    qualified_universe, qualification_rejections = _build_qualification_universe(
+        prices, universe, stock_basic, data.namechange, compat_params
+    )
+    rejections = pd.concat(
+        [basic_rejections, qualification_rejections], ignore_index=True
+    )
+    if not qualified_universe:
+        funnel = _build_funnel(
+            int(stock_basic["ts_code"].nunique()) if "ts_code" in stock_basic else 0,
+            static_basic_count,
+            0,
+            0,
+            pd.DataFrame(),
+            0,
+        )
+        result = _cycle_result(
+            pd.DataFrame(), pd.DataFrame(), rejections, params, "",
+            bool(data.historical_name_complete),
+        )
+        result.funnel = funnel
+        return result
+    universe = qualified_universe
 
     _emit_backtest_progress(progress, "循环状态机", 2, 8)
     trades: list[Dict[str, object]] = []
@@ -160,8 +186,8 @@ def run_cycle_trading(
     all_count = int(stock_basic["ts_code"].nunique()) if "ts_code" in stock_basic else 0
     basic_count = len(universe)
     obs_count = _cycle_observation_stock_count(prices, universe, params)
-    funnel = _build_funnel(all_count, basic_count, obs_count, signals, len(trades_df))
-    logs = _build_logs(signals, "full", basic_rejections)
+    funnel = _build_funnel(all_count, static_basic_count, basic_count, obs_count, signals, len(trades_df))
+    logs = _build_logs(signals, "full", rejections)
     equity_curve = _build_equity_curve(trades_df)
     metrics = _summarize_trades(trades_df, equity_curve, params)
     _emit_backtest_progress(progress, "结果汇总", 8, 8)
@@ -174,6 +200,11 @@ def run_cycle_trading(
         logs=logs,
         metrics=metrics,
         equity_curve=equity_curve,
+        methodology={
+            "historical_name_complete": bool(data.historical_name_complete),
+            "dynamic_listing_eligibility": True,
+            "min_listing_days": params.min_listing_days,
+        },
     )
 
 
@@ -243,6 +274,8 @@ def _cycle_batch_data(
         income=subset(data.income),
         balancesheet=pd.DataFrame(),
         cashflow=pd.DataFrame(),
+        namechange=subset(data.namechange),
+        historical_name_complete=data.historical_name_complete,
     )
 
 
@@ -294,6 +327,13 @@ def _run_stock_state_machine(
 ) -> tuple[list[Dict[str, object]], list[pd.DataFrame]]:
     ma_window = _normalize_buy_ma_window(params.buy_ma_window)
     stock_prices = _add_cycle_price_features(stock_prices, params)
+    stock_prices = _add_point_in_time_eligibility(
+        stock_prices,
+        pd.DataFrame([stock_info]),
+        data.namechange,
+        _compat_backtest_params(params),
+        "trade_date",
+    )
 
     trades: list[Dict[str, object]] = []
     signals: list[pd.DataFrame] = []
@@ -313,6 +353,9 @@ def _run_stock_state_machine(
         if trade_count >= params.max_trades_per_stock:
             break
         if eligibility_start_date and current_date < eligibility_start_date:
+            index += 1
+            continue
+        if not bool(current.get("eligibility_pass", False)):
             index += 1
             continue
 
@@ -335,6 +378,9 @@ def _run_stock_state_machine(
         )
         if confirm_index is None:
             break
+        if not bool(stock_prices.iloc[confirm_index].get("eligibility_pass", False)):
+            index = confirm_index + 1
+            continue
         buy_index = confirm_index + 1
         if buy_index >= len(stock_prices):
             break
@@ -482,6 +528,10 @@ def _build_cycle_signal(
         "down_limit_adj": confirm.get("down_limit_adj"),
         "amount_yuan": confirm.get("amount_yuan"),
         "avg_amount_yuan": confirm.get("avg_amount_yuan"),
+        "listing_eligible_date": buy.get("listing_eligible_date"),
+        "status_check_date": buy.get("status_check_date"),
+        "historical_name": buy.get("historical_name"),
+        "eligibility_pass": buy.get("eligibility_pass", False),
     }
     return pd.DataFrame([row])
 
@@ -496,6 +546,10 @@ def _filter_cycle_signal(
     quality_cache: Optional["_CycleQualityCache"] = None,
 ) -> pd.DataFrame:
     out = signal.copy()
+    failed_eligibility = ~out["eligibility_pass"].fillna(False)
+    if failed_eligibility.any():
+        out.loc[failed_eligibility, "first_failure_stage"] = "上市资格"
+        out.loc[failed_eligibility, "first_failure_reason"] = "实际买入日不满足上市或历史状态资格"
     avg_amount = pd.to_numeric(out.get("avg_amount_yuan"), errors="coerce")
     if params.liquidity_amount_yuan <= 0:
         out["liquidity_pass"] = True
@@ -527,7 +581,9 @@ def _filter_cycle_signal(
     if failed.any():
         out.loc[failed, "first_failure_stage"] = "成交"
         out.loc[failed, "first_failure_reason"] = "跌停或接近跌停，视为不可成交"
-    out["cycle_trade_pass"] = out["stage_tradable_pass"].fillna(False)
+    out["cycle_trade_pass"] = (
+        out["stage_tradable_pass"].fillna(False) & out["eligibility_pass"].fillna(False)
+    )
     return out
 
 
@@ -1008,6 +1064,7 @@ def _cycle_result(
     logs: pd.DataFrame,
     params: CycleTradingParams,
     reason: str = "",
+    historical_name_complete: bool = False,
 ) -> BacktestResult:
     if reason:
         logs = pd.DataFrame([{"stage": "数据", "reason": reason, "count": 0}])
@@ -1021,6 +1078,11 @@ def _cycle_result(
         logs=logs,
         metrics=_summarize_trades(trades, equity_curve, params),
         equity_curve=equity_curve,
+        methodology={
+            "historical_name_complete": historical_name_complete,
+            "dynamic_listing_eligibility": True,
+            "min_listing_days": params.min_listing_days,
+        },
     )
 
 

@@ -20,6 +20,7 @@ from .models import DataBundle
 
 TABLES: Dict[str, str] = {
     "stock_basic": "stock_basic",
+    "namechange": "namechange",
     "trade_cal": "trade_cal",
     "prices": "prices",
     "weekly_prices": "weekly_prices",
@@ -399,13 +400,7 @@ def completed_price_codes_from_existing_data(
     if not open_date_values:
         return set()
 
-    with _duckdb() as con:
-        stock_basic = con.execute(
-            """
-            SELECT ts_code, CAST(list_date AS VARCHAR) AS list_date
-            FROM stock_basic
-            """
-        ).fetchdf()
+    stock_basic = read_table("stock_basic", columns=("ts_code", "list_date", "delist_date"))
     if stock_basic.empty:
         return set()
 
@@ -414,11 +409,16 @@ def completed_price_codes_from_existing_data(
     stock_scope["first_needed"] = stock_scope["list_date"].map(
         lambda value: max(start_date, value) if len(value) == 8 and value.isdigit() else start_date
     )
+    if "delist_date" not in stock_scope.columns:
+        stock_scope["delist_date"] = pd.NA
+    stock_scope["last_needed"] = stock_scope["delist_date"].fillna(end_date).astype(str).map(
+        lambda value: min(end_date, value) if len(value) == 8 and value.isdigit() else end_date
+    )
     open_dates_df = pd.DataFrame({"trade_date": open_date_values})
     tolerance = max(0, int(trailing_open_date_tolerance))
 
     with _duckdb() as con:
-        con.register("stock_scope_df", stock_scope[["ts_code", "first_needed"]])
+        con.register("stock_scope_df", stock_scope[["ts_code", "first_needed", "last_needed"]])
         con.register("open_dates_df", open_dates_df)
         rows = con.execute(
             """
@@ -433,6 +433,7 @@ def completed_price_codes_from_existing_data(
                 FROM stock_scope_df s
                 LEFT JOIN open_dates_df o
                   ON o.trade_date >= s.first_needed
+                 AND o.trade_date <= s.last_needed
             ),
             actual AS (
                 SELECT DISTINCT
@@ -748,7 +749,7 @@ def backtest_readiness_report(
         expected_counts = _expected_stock_counts(con, tables, open_dates)
         expected_price_codes = _expected_price_codes_for_readiness(con, tables, open_dates)
         latest_updates = _latest_updates_for_report(con, tables)
-        stock_codes = _stock_codes_for_readiness(con, tables)
+        stock_codes = _stock_codes_for_readiness(con, tables, start_date, end_date)
 
         required_rows = [
             _stock_basic_readiness(con, tables, latest_updates),
@@ -844,18 +845,30 @@ def backtest_readiness_report(
     }
 
 
-def _stock_codes_for_readiness(con, tables: set[str]) -> list[str]:
+def _stock_codes_for_readiness(
+    con,
+    tables: set[str],
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> list[str]:
     if "stock_basic" not in tables:
         return []
-    rows = con.execute(
-        """
-        SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
-        FROM stock_basic
-        WHERE ts_code IS NOT NULL
-        ORDER BY ts_code
-        """
-    ).fetchall()
-    return [row[0] for row in rows]
+    stock_basic = con.execute("SELECT * FROM stock_basic").fetchdf()
+    if stock_basic.empty:
+        return []
+    if "delist_date" not in stock_basic.columns:
+        stock_basic["delist_date"] = pd.NA
+    active = stock_basic[stock_basic["ts_code"].notna()].copy()
+    if end_date:
+        active = active[
+            active["list_date"].isna() | (active["list_date"].astype(str) <= str(end_date))
+        ]
+    if start_date:
+        active = active[
+            active["delist_date"].isna()
+            | (active["delist_date"].astype(str) >= str(start_date))
+        ]
+    return sorted(active["ts_code"].astype(str).unique().tolist())
 
 
 def _expected_price_codes_for_readiness(
@@ -866,19 +879,23 @@ def _expected_price_codes_for_readiness(
     if "stock_basic" not in tables or open_dates.empty:
         return []
 
+    first_trade_date = str(open_dates["trade_date"].astype(str).min())
     last_trade_date = str(open_dates["trade_date"].astype(str).max())
-    rows = con.execute(
-        """
-        SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
-        FROM stock_basic
-        WHERE ts_code IS NOT NULL
-          AND list_date IS NOT NULL
-          AND CAST(list_date AS VARCHAR) <= ?
-        ORDER BY ts_code
-        """,
-        [last_trade_date],
-    ).fetchall()
-    return [row[0] for row in rows]
+    stock_basic = con.execute("SELECT * FROM stock_basic").fetchdf()
+    if stock_basic.empty:
+        return []
+    if "delist_date" not in stock_basic.columns:
+        stock_basic["delist_date"] = pd.NA
+    active = stock_basic[
+        stock_basic["ts_code"].notna()
+        & stock_basic["list_date"].notna()
+        & (stock_basic["list_date"].astype(str) <= last_trade_date)
+        & (
+            stock_basic["delist_date"].isna()
+            | (stock_basic["delist_date"].astype(str) >= first_trade_date)
+        )
+    ]
+    return sorted(active["ts_code"].astype(str).unique().tolist())
 
 
 def _stock_basic_readiness(
@@ -1301,23 +1318,20 @@ def _expected_stock_counts(
         result["expected_stock_count"] = pd.NA
         return result
 
-    stock_basic = con.execute(
-        """
-        SELECT ts_code, CAST(list_date AS VARCHAR) AS list_date
-        FROM stock_basic
-        WHERE list_date IS NOT NULL
-        """
-    ).fetchdf()
-    list_dates = pd.to_datetime(
-        stock_basic["list_date"], format="%Y%m%d", errors="coerce"
-    ).dropna()
-    if list_dates.empty:
+    stock_basic = con.execute("SELECT * FROM stock_basic").fetchdf()
+    if "delist_date" not in stock_basic.columns:
+        stock_basic["delist_date"] = pd.NA
+    list_dates = pd.to_datetime(stock_basic["list_date"], format="%Y%m%d", errors="coerce")
+    delist_dates = pd.to_datetime(stock_basic["delist_date"], format="%Y%m%d", errors="coerce")
+    if list_dates.dropna().empty:
         result["expected_stock_count"] = pd.NA
         return result
 
-    list_dates = list_dates.sort_values()
     trade_dates = pd.to_datetime(result["trade_date"], format="%Y%m%d", errors="coerce")
-    result["expected_stock_count"] = list_dates.searchsorted(trade_dates, side="right")
+    result["expected_stock_count"] = [
+        int(((list_dates <= date) & (delist_dates.isna() | (delist_dates >= date))).sum())
+        for date in trade_dates
+    ]
     return result
 
 
@@ -1466,10 +1480,12 @@ def annual_data_status_report() -> Dict[str, Any]:
         }
         latest_updates = _latest_updates_for_report(con, tables)
         stock_basic = _stock_basic_status_summary(con, tables, latest_updates)
+        namechange = _namechange_status_summary(con, tables, latest_updates)
         years = sorted(_annual_status_years(con, tables))
         if not years:
             return {
                 "stock_basic": stock_basic,
+                "namechange": namechange,
                 "details": pd.DataFrame(columns=detail_columns),
             }
 
@@ -1525,14 +1541,18 @@ def annual_data_status_report() -> Dict[str, Any]:
 
     details = pd.DataFrame(rows, columns=detail_columns)
     if details.empty:
-        return {"stock_basic": stock_basic, "details": details}
+        return {"stock_basic": stock_basic, "namechange": namechange, "details": details}
 
     item_order = {label: index for index, (_, label) in enumerate(ANNUAL_STATUS_ITEMS)}
     details["_item_order"] = details["item"].map(item_order)
     details = details.sort_values(["_item_order", "year"]).drop(columns="_item_order")
     details["year"] = details["year"].astype(int)
     details["ratio"] = details["ratio"].astype(float)
-    return {"stock_basic": stock_basic, "details": details.reset_index(drop=True)}
+    return {
+        "stock_basic": stock_basic,
+        "namechange": namechange,
+        "details": details.reset_index(drop=True),
+    }
 
 
 def _stock_basic_status_summary(
@@ -1545,6 +1565,19 @@ def _stock_basic_status_summary(
         "status": "完成" if stock_count > 0 else "未同步",
         "stock_count": stock_count,
         "latest_update": _latest_update_text(latest_updates.get("stock_basic")),
+    }
+
+
+def _namechange_status_summary(
+    con,
+    tables: set[str],
+    latest_updates: dict[str, object],
+) -> dict[str, object]:
+    row_count = _table_row_count(con, tables, "namechange")
+    return {
+        "status": "完成" if row_count > 0 or "namechange" in latest_updates else "未同步",
+        "row_count": row_count,
+        "latest_update": _latest_update_text(latest_updates.get("namechange")),
     }
 
 
@@ -1631,22 +1664,23 @@ def _stock_counts_by_year(
 ) -> dict[int, int]:
     if "stock_basic" not in tables or not years:
         return {year: 0 for year in years}
-    stock_basic = con.execute(
-        """
-        SELECT CAST(list_date AS VARCHAR) AS list_date
-        FROM stock_basic
-        WHERE list_date IS NOT NULL
-        """
-    ).fetchdf()
+    stock_basic = con.execute("SELECT * FROM stock_basic").fetchdf()
     if stock_basic.empty:
         return {year: 0 for year in years}
 
-    list_dates = pd.to_datetime(stock_basic["list_date"], format="%Y%m%d", errors="coerce").dropna()
-    if list_dates.empty:
+    if "delist_date" not in stock_basic.columns:
+        stock_basic["delist_date"] = pd.NA
+    list_dates = pd.to_datetime(stock_basic["list_date"], format="%Y%m%d", errors="coerce")
+    delist_dates = pd.to_datetime(stock_basic["delist_date"], format="%Y%m%d", errors="coerce")
+    if list_dates.dropna().empty:
         return {year: 0 for year in years}
-    list_dates = list_dates.sort_values()
     return {
-        year: int(list_dates.searchsorted(pd.Timestamp(year=year, month=12, day=31), side="right"))
+        year: int(
+            (
+                (list_dates <= pd.Timestamp(year=year, month=12, day=31))
+                & (delist_dates.isna() | (delist_dates >= pd.Timestamp(year=year, month=1, day=1)))
+            ).sum()
+        )
         for year in years
     }
 
@@ -1959,6 +1993,16 @@ STOCK_BASIC_COLUMNS = (
     "market",
     "list_status",
     "list_date",
+    "delist_date",
+)
+
+NAMECHANGE_COLUMNS = (
+    "ts_code",
+    "name",
+    "start_date",
+    "end_date",
+    "ann_date",
+    "change_reason",
 )
 
 DAILY_BASIC_COLUMNS = (
@@ -2009,6 +2053,12 @@ def load_bundle(
     return DataBundle(
         prices=read_table("prices", price_where, columns=PRICE_COLUMNS),
         stock_basic=read_table("stock_basic", columns=STOCK_BASIC_COLUMNS),
+        namechange=read_table(
+            "namechange",
+            f"(start_date IS NULL OR start_date <= '{end_date}') AND "
+            f"(end_date IS NULL OR end_date >= '{start_date}')",
+            columns=NAMECHANGE_COLUMNS,
+        ),
         daily_basic=read_table("daily_basic", price_where, columns=DAILY_BASIC_COLUMNS),
         fina_indicator=read_table(
             "fina_indicator",
@@ -2018,7 +2068,25 @@ def load_bundle(
         income=read_table("income", columns=INCOME_COLUMNS),
         balancesheet=read_table("balancesheet") if include_unused_financials else pd.DataFrame(),
         cashflow=read_table("cashflow") if include_unused_financials else pd.DataFrame(),
+        historical_name_complete=_historical_name_range_complete(start_date, end_date),
     )
+
+
+def _historical_name_range_complete(start_date: str, end_date: str) -> bool:
+    init_db()
+    if not table_exists("stock_basic"):
+        return False
+    with _duckdb() as con:
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+            ).fetchall()
+        }
+        expected = set(_stock_codes_for_readiness(con, tables, start_date, end_date))
+    if not expected:
+        return False
+    return expected.issubset(completed_sync_items("namechange", start_date, end_date))
 
 
 def benchmark_report(

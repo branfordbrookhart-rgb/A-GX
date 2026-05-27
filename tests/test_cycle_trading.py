@@ -152,6 +152,58 @@ def test_cycle_discards_signal_when_actual_buy_day_exceeds_buy_end():
     assert result.trades.empty
 
 
+def test_cycle_admits_stock_listed_after_buy_window_starts_once_it_is_eligible():
+    bundle = _cycle_bundle([20, 14, 15, 16])
+    bundle.stock_basic.loc[0, "ts_code"] = "688001.SH"
+    bundle.stock_basic.loc[0, "list_date"] = "20230102"
+    bundle.prices["ts_code"] = "688001.SH"
+    bundle.prices.loc[bundle.prices["trade_date"] == "20230104", "low"] = 14.0
+    params = _params(
+        buy_start="20230101",
+        buy_end="20230105",
+        trade_end="20230105",
+        min_listing_days=1,
+        x_pct=70,
+        take_profit_pct=100,
+    )
+
+    result = run_cycle_trading(bundle, params, thresholds=_no_quality_thresholds())
+
+    assert result.trades.iloc[0]["ts_code"] == "688001.SH"
+    assert result.trades.iloc[0]["actual_buy_date"] == "20230104"
+    assert result.trades.iloc[0]["listing_eligible_date"] == "20230103"
+    assert "买入期内可参与(上市满250天)" in result.funnel["stage"].tolist()
+
+
+def test_cycle_actual_buy_day_historical_st_fails_eligibility_stage():
+    bundle = _cycle_bundle([20, 14, 14, 16])
+    bundle.prices.loc[bundle.prices["trade_date"] == "20230104", "low"] = 14.0
+    bundle.namechange = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "name": "*ST买入日",
+                "start_date": "20230104",
+                "end_date": "20230104",
+            }
+        ]
+    )
+    params = _params(
+        buy_start="20230103",
+        buy_end="20230104",
+        trade_end="20230105",
+        x_pct=70,
+        take_profit_pct=100,
+    )
+
+    result = run_cycle_trading(bundle, params, thresholds=_no_quality_thresholds())
+
+    assert result.trades.empty
+    assert result.signals.iloc[0]["first_failure_stage"] == "上市资格"
+    stage = result.funnel[result.funnel["stage"] == "候选日通过上市资格"].iloc[0]
+    assert stage["count"] == 0
+
+
 def test_cycle_reenters_only_after_cooling_and_new_touch():
     bundle = _cycle_bundle([10, 20, 14, 17, 19, 20, 14, 17, 18])
     bundle.prices.loc[bundle.prices["trade_date"] == "20230105", "low"] = 14.0

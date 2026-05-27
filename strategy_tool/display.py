@@ -7,6 +7,7 @@ import pandas as pd
 
 TABLE_LABELS = {
     "stock_basic": "基础信息",
+    "namechange": "历史名称",
     "trade_cal": "交易日历",
     "prices": "日线数据",
     "weekly_prices": "周线数据",
@@ -120,6 +121,9 @@ TRADE_COLUMN_LABELS = {
     "income_end_date": "利润表报告期",
     "loss_filter_source": "亏损筛选来源",
     "loss_filter_value": "亏损筛选值",
+    "listing_eligible_date": "上市资格生效日",
+    "status_check_date": "状态判定日",
+    "historical_name": "买入时历史名称",
 }
 
 EQUITY_COLUMN_LABELS = {

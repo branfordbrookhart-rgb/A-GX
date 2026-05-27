@@ -57,6 +57,7 @@ from strategy_tool.tushare_client import (
     fetch_financials,
     fetch_index_prices,
     fetch_stock_basic,
+    fetch_stock_namechanges,
     fetch_trade_cal,
 )
 
@@ -131,6 +132,7 @@ def resolve_base_parameter_values(
 def render_backtest_page() -> None:
     with st.sidebar:
         st.header("回测参数")
+        st.caption("上市满 250 天按候选买入日动态判断。")
         run_mode = st.selectbox("回测模式", RUN_MODES)
         process_count = 1
         if run_mode in ("循环交易", "自动寻优"):
@@ -1246,6 +1248,10 @@ def render_results(
     result_tabs = st.tabs(["信号漏斗", "基准对比", "策略拆解", "交易明细", "复盘分析", "指数走势", "导出"])
     with result_tabs[0]:
         st.subheader("信号漏斗")
+        if getattr(result, "layer", "") == "cycle":
+            st.caption("循环交易：资格阶段及以前按股票数统计；触发及以后按循环信号尝试/成交次数统计，后续数量可能大于股票数。")
+        if not bool((getattr(result, "methodology", {}) or {}).get("historical_name_complete", False)):
+            st.warning("历史名称未同步，ST 筛选将使用当前名称，长期回测存在前视偏差。")
         funnel = result.funnel.copy()
         if "阶段通过率" in funnel.columns:
             funnel["阶段通过率"] = funnel["阶段通过率"].map(_pct)
@@ -1570,6 +1576,7 @@ def render_data_page() -> None:
     try:
         status_report = annual_data_status_report()
         _render_stock_basic_status(status_report["stock_basic"])
+        _render_namechange_status(status_report.get("namechange", {}))
         details = status_report["details"]
         if details.empty:
             st.info("还没有足够的本地时间序列数据生成年度下载状态矩阵。请先同步交易日历、日线或财务数据。")
@@ -1607,28 +1614,30 @@ def render_data_page() -> None:
 
     st.caption("核心财务 = 财务指标 + 利润表；扩展财务 = 资产负债表 + 现金流量表。")
 
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
     if c1.button("同步基础信息", use_container_width=True):
         _run_sync("基础信息", lambda: fetch_stock_basic())
     if c2.button("同步交易日历", use_container_width=True):
         _run_sync("交易日历", lambda: fetch_trade_cal(sync_start, sync_end))
-    if c3.button("同步日线数据", use_container_width=True):
+    if c3.button("同步历史名称", use_container_width=True):
+        _run_sync("历史名称", lambda: fetch_stock_namechanges(sync_start, sync_end))
+    if c4.button("同步日线数据", use_container_width=True):
         _run_daily_sync(sync_start, sync_end)
-    if c4.button("同步核心财务", use_container_width=True):
+    if c5.button("同步核心财务", use_container_width=True):
         _run_financial_sync(
             sync_start,
             sync_end,
             tables=("fina_indicator", "income"),
             label="核心财务数据",
         )
-    if c5.button("补齐扩展财务", use_container_width=True):
+    if c6.button("补齐扩展财务", use_container_width=True):
         _run_financial_sync(
             sync_start,
             sync_end,
             tables=("balancesheet", "cashflow"),
             label="扩展财务数据",
         )
-    if c6.button("同步指数行情", use_container_width=True):
+    if c7.button("同步指数行情", use_container_width=True):
         _run_index_sync(sync_start, sync_end)
 
 
@@ -1902,6 +1911,13 @@ def _render_stock_basic_status(summary: Dict[str, Any]) -> None:
     status_col, count_col, updated_col = st.columns(3)
     status_col.metric("基础信息状态", summary.get("status") or "未同步")
     count_col.metric("股票数量", int(summary.get("stock_count") or 0))
+    updated_col.metric("最近同步", summary.get("latest_update") or "未同步")
+
+
+def _render_namechange_status(summary: Dict[str, Any]) -> None:
+    status_col, count_col, updated_col = st.columns(3)
+    status_col.metric("历史名称状态", summary.get("status") or "未同步")
+    count_col.metric("历史名称记录", int(summary.get("row_count") or 0))
     updated_col.metric("最近同步", summary.get("latest_update") or "未同步")
 
 

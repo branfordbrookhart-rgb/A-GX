@@ -32,9 +32,11 @@ class BacktestContext:
     stock_basic: pd.DataFrame
     all_count: int
     basic_count: int
+    qualified_count: int
     obs_count: int
     signals: pd.DataFrame
     basic_rejections: pd.DataFrame
+    historical_name_complete: bool = False
     empty_reason: str = ""
 
 
@@ -102,18 +104,26 @@ def _build_backtest_context(
             stock_basic=stock_basic,
             all_count=0,
             basic_count=0,
+            qualified_count=0,
             obs_count=0,
             signals=pd.DataFrame(),
             basic_rejections=pd.DataFrame(),
+            historical_name_complete=bool(data.historical_name_complete),
             empty_reason="没有价格数据",
         )
 
     _emit_backtest_progress(progress, "基础股票池", 2, total_steps)
     universe, basic_rejections = _build_basic_universe(stock_basic, prices, params)
+    qualified_universe, qualification_rejections = _build_qualification_universe(
+        prices, universe, stock_basic, data.namechange, params
+    )
+    rejections = pd.concat(
+        [basic_rejections, qualification_rejections], ignore_index=True
+    )
     _emit_backtest_progress(progress, "观察期高点", 3, total_steps)
-    obs_high = _build_observation_high(prices, universe, params)
+    obs_high = _build_observation_high(prices, qualified_universe, params)
     _emit_backtest_progress(progress, "股价回撤触发", 4, total_steps)
-    signals = _build_price_signals(prices, obs_high, stock_basic, params)
+    signals = _build_price_signals(prices, obs_high, stock_basic, data.namechange, params)
 
     _emit_backtest_progress(progress, "流动性筛选", 5, total_steps)
     signals = _add_liquidity(prices, signals, params)
@@ -129,9 +139,11 @@ def _build_backtest_context(
         stock_basic=stock_basic,
         all_count=_safe_nunique(stock_basic, "ts_code"),
         basic_count=len(universe),
+        qualified_count=len(qualified_universe),
         obs_count=len(obs_high),
         signals=signals,
-        basic_rejections=basic_rejections,
+        basic_rejections=rejections,
+        historical_name_complete=bool(data.historical_name_complete),
     )
 
 
@@ -161,6 +173,7 @@ def _result_from_context(
     funnel = _build_funnel(
         all_count=context.all_count,
         basic_count=context.basic_count,
+        qualified_count=context.qualified_count,
         obs_count=context.obs_count,
         signals=signals,
         final_count=len(trades),
@@ -176,6 +189,11 @@ def _result_from_context(
         logs=logs,
         metrics=metrics,
         equity_curve=equity_curve,
+        methodology={
+            "historical_name_complete": context.historical_name_complete,
+            "dynamic_listing_eligibility": True,
+            "min_listing_days": params.min_listing_days,
+        },
     )
 
 
@@ -293,10 +311,11 @@ def _prepare_stock_basic(stock_basic: pd.DataFrame, prices: pd.DataFrame) -> pd.
         df = stock_basic.copy()
         if "ts_code" not in df.columns:
             raise ValueError("stock_basic must contain ts_code")
-        for col in ("name", "industry", "market", "list_status", "list_date"):
+        for col in ("name", "industry", "market", "list_status", "list_date", "delist_date"):
             if col not in df.columns:
                 df[col] = pd.NA
         df["list_date"] = df["list_date"].map(_date_str_or_none)
+        df["delist_date"] = df["delist_date"].map(_date_str_or_none)
         return df
 
     codes = sorted(prices["ts_code"].dropna().unique().tolist())
@@ -308,6 +327,7 @@ def _prepare_stock_basic(stock_basic: pd.DataFrame, prices: pd.DataFrame) -> pd.
             "market": "未知",
             "list_status": "L",
             "list_date": "19900101",
+            "delist_date": pd.NA,
         }
     )
 
@@ -330,18 +350,8 @@ def _build_basic_universe(
             df.loc[failed, "_basic_reject_reason"] = reason
         active = active & ~failed
 
-    if "list_status" in df.columns:
-        reject(~df["list_status"].fillna("L").eq("L"), "不是正常上市状态")
     if params.exclude_bj:
         reject(df["ts_code"].str.endswith(".BJ", na=False), "北交所股票已排除")
-    if params.exclude_st and "name" in df.columns:
-        bad_name = df["name"].fillna("").str.contains(r"^\*?ST|退", regex=True)
-        reject(bad_name, "ST、*ST 或退市相关股票")
-
-    buy_start = pd.to_datetime(_date_str(params.buy_start), format="%Y%m%d")
-    list_dates = pd.to_datetime(df["list_date"], format="%Y%m%d", errors="coerce")
-    age_days = (buy_start - list_dates).dt.days
-    reject(age_days.fillna(params.min_listing_days + 1) < params.min_listing_days, f"上市不足 {params.min_listing_days} 天")
 
     available_codes = set(prices["ts_code"].dropna().unique().tolist())
     reject(~df["ts_code"].isin(available_codes), "本地行情数据缺失")
@@ -359,6 +369,107 @@ def _build_basic_universe(
         )
         rejection_log = rejection_log[["ts_code", "name", "stage", "reason"]]
     return sorted(accepted["ts_code"].dropna().unique().tolist()), rejection_log
+
+
+def _build_qualification_universe(
+    prices: pd.DataFrame,
+    universe: Iterable[str],
+    stock_basic: pd.DataFrame,
+    namechange: pd.DataFrame,
+    params: BacktestParams,
+) -> tuple[List[str], pd.DataFrame]:
+    codes = set(str(code) for code in universe)
+    candidates = prices[
+        prices["ts_code"].astype(str).isin(codes)
+        & prices["trade_date"].between(_date_str(params.buy_start), _date_str(params.buy_end))
+    ][["ts_code", "trade_date"]].drop_duplicates()
+    evaluated = _add_point_in_time_eligibility(
+        candidates, stock_basic, namechange, params, "trade_date"
+    )
+    qualified = (
+        sorted(evaluated.loc[evaluated["eligibility_pass"], "ts_code"].astype(str).unique().tolist())
+        if not evaluated.empty
+        else []
+    )
+    failed_codes = codes - set(qualified)
+    if not failed_codes:
+        return qualified, pd.DataFrame(columns=["ts_code", "name", "stage", "reason"])
+    info = stock_basic[stock_basic["ts_code"].astype(str).isin(failed_codes)].copy()
+    rows = []
+    buy_end = pd.to_datetime(_date_str(params.buy_end), format="%Y%m%d")
+    for row in info.to_dict("records"):
+        ts_code = str(row.get("ts_code"))
+        list_date = pd.to_datetime(row.get("list_date"), format="%Y%m%d", errors="coerce")
+        eligible_date = (
+            list_date + pd.Timedelta(days=params.min_listing_days)
+            if pd.notna(list_date)
+            else pd.NaT
+        )
+        stock_rows = evaluated[evaluated["ts_code"].astype(str).eq(ts_code)]
+        if pd.isna(eligible_date) or eligible_date > buy_end:
+            reason = f"买入期结束前上市未满 {params.min_listing_days} 天"
+        elif stock_rows.empty or not stock_rows["date_range_pass"].fillna(False).any():
+            reason = "买入期内已退市或没有可交易日期"
+        elif params.exclude_st and not stock_rows["eligibility_pass"].fillna(False).any():
+            reason = "买入期内仅处于 ST、*ST 或退市名称状态"
+        else:
+            reason = "买入期内已退市或没有可交易日期"
+        rows.append({"ts_code": ts_code, "name": row.get("name"), "stage": "上市资格", "reason": reason})
+    return qualified, pd.DataFrame(rows, columns=["ts_code", "name", "stage", "reason"])
+
+
+def _add_point_in_time_eligibility(
+    rows: pd.DataFrame,
+    stock_basic: pd.DataFrame,
+    namechange: pd.DataFrame,
+    params: BacktestParams,
+    date_col: str,
+) -> pd.DataFrame:
+    if rows is None or rows.empty:
+        return rows.copy() if rows is not None else pd.DataFrame()
+    out = rows.copy()
+    metadata_cols = ["ts_code", "name", "list_date", "delist_date"]
+    metadata = stock_basic[[col for col in metadata_cols if col in stock_basic.columns]].copy()
+    existing = [col for col in metadata_cols if col != "ts_code" and col in out.columns]
+    out = out.drop(columns=existing, errors="ignore").merge(metadata, on="ts_code", how="left")
+    check_date = pd.to_datetime(out[date_col].map(_date_str), format="%Y%m%d", errors="coerce")
+    list_date = pd.to_datetime(out["list_date"], format="%Y%m%d", errors="coerce")
+    delist_date = pd.to_datetime(out.get("delist_date"), format="%Y%m%d", errors="coerce")
+    eligible_date = list_date + pd.to_timedelta(params.min_listing_days, unit="D")
+    out["listing_eligible_date"] = eligible_date.dt.strftime("%Y%m%d")
+    out["status_check_date"] = out[date_col].map(_date_str)
+    out["historical_name"] = out["name"]
+    out["date_range_pass"] = (
+        check_date.notna()
+        & eligible_date.notna()
+        & (check_date >= eligible_date)
+        & (delist_date.isna() | (check_date <= delist_date))
+    )
+    if namechange is not None and not namechange.empty and {"ts_code", "name", "start_date"}.issubset(namechange.columns):
+        intervals = namechange.copy()
+        intervals["ts_code"] = intervals["ts_code"].astype(str)
+        intervals["start_date"] = pd.to_datetime(intervals["start_date"], format="%Y%m%d", errors="coerce")
+        intervals["end_date"] = pd.to_datetime(intervals.get("end_date"), format="%Y%m%d", errors="coerce")
+        interval_groups = {
+            code: group.sort_values("start_date")
+            for code, group in intervals.groupby("ts_code", sort=False)
+        }
+        for code, indexes in out.groupby(out["ts_code"].astype(str), sort=False).groups.items():
+            matches = interval_groups.get(code)
+            if matches is None:
+                continue
+            dates = check_date.loc[indexes]
+            for interval in matches.to_dict("records"):
+                active = (
+                    (pd.isna(interval["start_date"]) | (dates >= interval["start_date"]))
+                    & (pd.isna(interval["end_date"]) | (dates <= interval["end_date"]))
+                )
+                if active.any():
+                    out.loc[dates.index[active], "historical_name"] = interval["name"]
+    st_pass = ~out["historical_name"].fillna("").str.contains(r"^\*?ST|退", regex=True)
+    out["status_pass"] = st_pass if params.exclude_st else True
+    out["eligibility_pass"] = out["date_range_pass"] & out["status_pass"]
+    return out
 
 
 def _build_observation_high(
@@ -385,6 +496,7 @@ def _build_price_signals(
     prices: pd.DataFrame,
     obs_high: pd.DataFrame,
     stock_basic: pd.DataFrame,
+    namechange: pd.DataFrame,
     params: BacktestParams,
 ) -> pd.DataFrame:
     if obs_high.empty:
@@ -394,6 +506,8 @@ def _build_price_signals(
         prices["trade_date"].between(_date_str(params.buy_start), _date_str(params.buy_end))
     ].copy()
     buy = buy.merge(obs_high, on="ts_code", how="inner")
+    buy = _add_point_in_time_eligibility(buy, stock_basic, namechange, params, "trade_date")
+    buy = buy[buy["eligibility_pass"]].copy()
     buy["trigger_price"] = buy["observation_high"] * params.x_pct / 100.0
     buy = buy[buy["low_adj"] <= buy["trigger_price"]]
     if buy.empty:
@@ -415,7 +529,9 @@ def _build_price_signals(
         result_source["buy_ma_window"] = pd.NA
         result_source["buy_ma_value"] = pd.NA
     else:
-        result_source = _apply_ma_confirmation(prices, first_touch, params, ma_window)
+        result_source = _apply_ma_confirmation(
+            prices, first_touch, params, ma_window, stock_basic, namechange
+        )
 
     keep_cols = [
         "ts_code",
@@ -434,6 +550,9 @@ def _build_price_signals(
         "close_adj",
         "down_limit_adj",
         "amount_yuan",
+        "listing_eligible_date",
+        "status_check_date",
+        "historical_name",
     ]
     cols = [col for col in keep_cols if col in result_source.columns]
     result = result_source[cols].copy()
@@ -459,6 +578,8 @@ def _apply_ma_confirmation(
     first_touch: pd.DataFrame,
     params: BacktestParams,
     ma_window: int,
+    stock_basic: pd.DataFrame,
+    namechange: pd.DataFrame,
 ) -> pd.DataFrame:
     price_view = prices.sort_values(["ts_code", "trade_date"]).copy()
     price_view["trade_index"] = price_view.groupby("ts_code").cumcount()
@@ -485,6 +606,10 @@ def _apply_ma_confirmation(
         (candidates["trade_date"] >= candidates["first_touch_date"])
         & (candidates["trade_date"] <= _date_str(params.buy_end))
     ].copy()
+    candidates = _add_point_in_time_eligibility(
+        candidates, stock_basic, namechange, params, "trade_date"
+    )
+    candidates = candidates[candidates["eligibility_pass"]].copy()
     candidates["ma_confirmed"] = (
         pd.to_numeric(candidates["close_adj"], errors="coerce")
         > pd.to_numeric(candidates["buy_ma_value"], errors="coerce")
@@ -515,8 +640,16 @@ def _apply_ma_confirmation(
         )
         confirmed_view["buy_price"] = confirmed_view[["open_adj", "trigger_price"]].min(axis=1)
         confirmed_view = confirmed_view.drop(columns=["open_adj", "trigger_price"])
+        confirmed_view = _add_point_in_time_eligibility(
+            confirmed_view.rename(columns={"signal_date": "trade_date"}),
+            stock_basic,
+            namechange,
+            params,
+            "trade_date",
+        ).rename(columns={"trade_date": "signal_date"})
 
-    result = first_touch.merge(
+    audit_cols = ["listing_eligible_date", "status_check_date", "historical_name", "eligibility_pass"]
+    result = first_touch.drop(columns=audit_cols, errors="ignore").merge(
         touch[["ts_code", "first_touch_index"]],
         on="ts_code",
         how="left",
@@ -816,9 +949,16 @@ def _apply_sequential_filters(
         out["first_failure_reason"] = pd.NA
     out["filter_pass"] = True
 
-    ma_pass = out["ma_pass"].fillna(False) if "ma_pass" in out.columns else pd.Series(True, index=out.index)
+    eligibility_pass = (
+        out["eligibility_pass"].fillna(False)
+        if "eligibility_pass" in out.columns
+        else pd.Series(True, index=out.index)
+    )
+    out["stage_eligibility_pass"] = eligibility_pass
+    raw_ma_pass = out["ma_pass"].fillna(False) if "ma_pass" in out.columns else pd.Series(True, index=out.index)
+    ma_pass = eligibility_pass & raw_ma_pass
     out["stage_ma_pass"] = ma_pass
-    ma_failed = ~ma_pass
+    ma_failed = eligibility_pass & ~raw_ma_pass
     if ma_failed.any():
         out.loc[ma_failed & out["first_failure_stage"].isna(), "first_failure_stage"] = "均线过滤"
         out.loc[ma_failed & out["first_failure_reason"].isna(), "first_failure_reason"] = "均线未站上"
@@ -1350,12 +1490,16 @@ def _trade_row(
         "pb": signal.get("val_pb"),
         "loss_filter_source": signal.get("loss_filter_source"),
         "loss_filter_value": signal.get("loss_filter_value"),
+        "listing_eligible_date": signal.get("listing_eligible_date"),
+        "status_check_date": signal.get("status_check_date"),
+        "historical_name": signal.get("historical_name"),
     }
 
 
 def _build_funnel(
     all_count: int,
     basic_count: int,
+    qualified_count: int,
     obs_count: int,
     signals: pd.DataFrame,
     final_count: int,
@@ -1365,9 +1509,11 @@ def _build_funnel(
         rows = [
             _funnel_row("全部股票", all_count, all_count),
             _funnel_row("基础股票池", basic_count, all_count),
-            _funnel_row("观察期有效高点", obs_count, basic_count),
+            _funnel_row("买入期内可参与(上市满250天)", qualified_count, basic_count),
+            _funnel_row("观察期有效高点", obs_count, qualified_count),
             _funnel_row("触发价格回撤", price_count, obs_count),
-            _funnel_row("均线过滤(收盘>MA)", 0, price_count),
+            _funnel_row("候选日通过上市资格", 0, price_count),
+            _funnel_row("均线过滤(收盘>MA)", 0, 0),
             _funnel_row("通过流动性", 0, 0),
             _funnel_row("有已公告财务数据", 0, 0),
             _funnel_row("通过 ROE", 0, 0),
@@ -1384,11 +1530,14 @@ def _build_funnel(
         rows = [
             _funnel_row("全部股票", all_count, all_count),
             _funnel_row("基础股票池", basic_count, all_count),
-            _funnel_row("观察期有效高点", obs_count, basic_count),
+            _funnel_row("买入期内可参与(上市满250天)", qualified_count, basic_count),
+            _funnel_row("观察期有效高点", obs_count, qualified_count),
             _funnel_row("触发价格回撤", price_count, obs_count),
         ]
-        ma_count = _safe_bool_sum(signals, "stage_ma_pass", price_count)
-        rows.append(_funnel_row("均线过滤(收盘>MA)", ma_count, price_count))
+        signal_eligibility_count = _safe_bool_sum(signals, "stage_eligibility_pass", price_count)
+        rows.append(_funnel_row("候选日通过上市资格", signal_eligibility_count, price_count))
+        ma_count = _safe_bool_sum(signals, "stage_ma_pass", signal_eligibility_count)
+        rows.append(_funnel_row("均线过滤(收盘>MA)", ma_count, signal_eligibility_count))
         previous = ma_count
         for label, column in [
             ("通过流动性", "stage_liquidity_pass"),
@@ -1455,6 +1604,7 @@ def _log_stages_for_layer(layer: str) -> set[str]:
         return {"均线过滤", "流动性", "成交"}
     return {
         "基础股票池",
+        "上市资格",
         "均线过滤",
         "流动性",
         "财务数据",

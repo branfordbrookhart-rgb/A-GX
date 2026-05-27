@@ -704,9 +704,66 @@ class BacktestRulesTest(unittest.TestCase):
         reasons = dict(zip(basic_logs["ts_code"], basic_logs["reason"]))
         self.assertEqual(reasons["000002.SZ"], "本地行情数据缺失")
         self.assertEqual(reasons["000003.BJ"], "北交所股票已排除")
-        self.assertEqual(reasons["000004.SZ"], "ST、*ST 或退市相关股票")
-        self.assertEqual(reasons["000005.SZ"], "上市不足 250 天")
-        self.assertEqual(reasons["000006.SZ"], "上市不足 250 天")
+        self.assertEqual(reasons["000006.SZ"], "本地行情数据缺失")
+        qualification_logs = result.logs[result.logs["stage"] == "上市资格"]
+        qualification_reasons = dict(zip(qualification_logs["ts_code"], qualification_logs["reason"]))
+        self.assertEqual(qualification_reasons["000004.SZ"], "买入期内仅处于 ST、*ST 或退市名称状态")
+        self.assertEqual(qualification_reasons["000005.SZ"], "买入期结束前上市未满 250 天")
+
+    def test_stock_becomes_eligible_during_buy_window_and_later_touch_can_trade(self):
+        bundle = _single_stock_path([20, 20, 14, 14, 18])
+        bundle.stock_basic.loc[0, "list_date"] = "20230102"
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230105",
+            trade_end="20230106",
+            min_listing_days=3,
+            x_pct=70,
+            take_profit_pct=100,
+            stop_loss_pct=None,
+            liquidity_amount_yuan=0,
+            use_liquidity_filter=False,
+            use_quality_filter=False,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["buy_date"], "20230105")
+        self.assertEqual(result.trades.iloc[0]["listing_eligible_date"], "20230105")
+        self.assertIn("买入期内可参与(上市满250天)", result.funnel["stage"].tolist())
+
+    def test_historical_name_is_used_for_st_qualification_on_signal_date(self):
+        bundle = _single_stock_path([10, 20, 14, 17, 18])
+        bundle.stock_basic.loc[0, "name"] = "*ST当前名称"
+        bundle.namechange = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SZ",
+                    "name": "历史正常名称",
+                    "start_date": "20200101",
+                    "end_date": "20230131",
+                }
+            ]
+        )
+        params = BacktestParams(
+            observation_start="20230102",
+            observation_end="20230103",
+            buy_start="20230104",
+            buy_end="20230104",
+            trade_end="20230106",
+            x_pct=70,
+            take_profit_pct=100,
+            liquidity_amount_yuan=0,
+            use_liquidity_filter=False,
+            use_quality_filter=False,
+        )
+
+        result = run_backtest(bundle, params)
+
+        self.assertEqual(result.trades.iloc[0]["historical_name"], "历史正常名称")
+        self.assertEqual(result.trades.iloc[0]["status_check_date"], "20230104")
 
     def test_decomposition_has_four_layers(self):
         bundle = _sample_bundle()

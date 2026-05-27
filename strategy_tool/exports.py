@@ -140,6 +140,7 @@ def build_excel_report(
         rename_columns(result.equity_curve, EQUITY_COLUMN_LABELS).to_excel(
             writer, "收益曲线", index=False
         )
+        _methodology_frame(result, params).to_excel(writer, "回测口径", index=False)
         if params is not None:
             benchmark = benchmark_report(
                 params.buy_start,
@@ -162,6 +163,35 @@ def build_excel_report(
     return output.getvalue()
 
 
+def _methodology_frame(result: BacktestResult, params=None) -> pd.DataFrame:
+    methodology = getattr(result, "methodology", {}) or {}
+    listing_days = methodology.get(
+        "min_listing_days", getattr(params, "min_listing_days", 250)
+    )
+    has_history = bool(methodology.get("historical_name_complete", False))
+    return pd.DataFrame(
+        [
+            {"项目": "上市资格规则", "说明": f"上市满 {listing_days} 天按候选买入日动态判断"},
+            {
+                "项目": "历史名称状态",
+                "说明": (
+                    "已同步历史名称，按信号日判断 ST/*ST/退"
+                    if has_history
+                    else "历史名称未同步，ST 筛选将使用当前名称，长期回测存在前视偏差"
+                ),
+            },
+            {
+                "项目": "信号漏斗口径",
+                "说明": (
+                    "资格阶段及以前按股票数统计；触发及以后按循环信号尝试/成交次数统计"
+                    if getattr(result, "layer", "") == "cycle"
+                    else "各阶段按候选股票或交易信号筛选结果统计"
+                ),
+            },
+        ]
+    )
+
+
 def _trade_column_labels_for_result(result: BacktestResult) -> Mapping[str, str]:
     if getattr(result, "layer", "") == "cycle":
         return TRADE_COLUMN_LABELS
@@ -182,6 +212,9 @@ def build_sweep_excel_report(
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         _format_sweep_summary_for_excel(summary).to_excel(writer, "参数排行", index=False)
+        _methodology_frame(selected_result, selected_params).to_excel(
+            writer, "回测口径", index=False
+        )
         if all_results and params_by_id:
             _combined_result_sheet(
                 all_results,

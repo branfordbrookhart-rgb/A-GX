@@ -47,6 +47,76 @@ def test_fetch_frame_with_retry_returns_error_after_retries(monkeypatch):
     assert calls["count"] == 2
 
 
+def test_fetch_stock_basic_upserts_listed_delisted_and_paused_with_delist_date(monkeypatch):
+    calls = []
+    stored = []
+
+    class FakePro:
+        def stock_basic(self, **kwargs):
+            calls.append(kwargs)
+            return pd.DataFrame(
+                [{"ts_code": f"{kwargs['list_status']}001.SZ", "list_status": kwargs["list_status"], "delist_date": None}]
+            )
+
+    monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: FakePro())
+    monkeypatch.setattr(
+        tushare_client,
+        "upsert_table",
+        lambda table, df, keys: stored.append((table, df.copy(), keys)) or len(df),
+    )
+    monkeypatch.setattr(tushare_client, "append_update_log", lambda *args: None)
+
+    count = tushare_client.fetch_stock_basic()
+
+    assert count == 3
+    assert [call["list_status"] for call in calls] == ["L", "D", "P"]
+    assert all("delist_date" in call["fields"] for call in calls)
+    assert pd.concat([item[1] for item in stored])["list_status"].tolist() == ["L", "D", "P"]
+
+
+def test_fetch_stock_namechanges_upserts_complete_history_and_tracks_requested_range(monkeypatch):
+    captured = []
+    calls = []
+    progress_events = []
+    sync_rows = []
+
+    class FakePro:
+        def namechange(self, **kwargs):
+            calls.append(kwargs)
+            return pd.DataFrame(
+                [{"ts_code": kwargs["ts_code"], "name": "*ST A", "start_date": "20240102", "end_date": "20240120"}]
+            )
+
+    monkeypatch.setattr(tushare_client, "_pro_api", lambda token=None: FakePro())
+    monkeypatch.setattr(tushare_client, "_stock_codes", lambda token=None: ["000001.SZ", "000002.SZ"])
+    monkeypatch.setattr(tushare_client, "completed_sync_items", lambda *args: set())
+    monkeypatch.setattr(
+        tushare_client,
+        "upsert_table",
+        lambda table, df, keys: captured.append((table, keys)) or len(df),
+    )
+    monkeypatch.setattr(tushare_client, "append_update_log", lambda *args: None)
+    monkeypatch.setattr(tushare_client, "record_sync_progress", lambda *args: sync_rows.append(args))
+
+    count = tushare_client.fetch_stock_namechanges(
+        "20240101", "20240131", progress=progress_events.append
+    )
+
+    assert count == 2
+    assert calls == [{"ts_code": "000001.SZ"}, {"ts_code": "000002.SZ"}]
+    assert captured == [
+        ("namechange", ["ts_code", "start_date", "name"]),
+        ("namechange", ["ts_code", "start_date", "name"]),
+    ]
+    assert [row[2:4] for row in sync_rows] == [
+        ("20240101", "20240131"),
+        ("20240101", "20240131"),
+    ]
+    assert progress_events[-1]["phase"] == "done"
+    assert progress_events[-1]["completed"] == 2
+    assert progress_events[-1]["total"] == 2
+
+
 def test_fetch_daily_bundle_skips_completed_dates(monkeypatch):
     class FakePro:
         def __init__(self):

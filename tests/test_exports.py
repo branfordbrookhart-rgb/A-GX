@@ -81,6 +81,27 @@ def test_excel_report_accepts_cycle_trading_params(monkeypatch):
     assert "基准对比" in workbook.sheetnames
 
 
+def test_excel_report_exports_dynamic_eligibility_methodology_and_audit_columns(monkeypatch):
+    monkeypatch.setattr(exports, "benchmark_report", lambda *_args, **_kwargs: pd.DataFrame())
+    monkeypatch.setattr(exports, "index_daily_prices", lambda *_args, **_kwargs: pd.DataFrame())
+    result = _result("000001.SZ", 0.10)
+    result.trades["listing_eligible_date"] = "20240103"
+    result.trades["status_check_date"] = "20240201"
+    result.trades["historical_name"] = "历史名称"
+    result.methodology = {"historical_name_complete": False}
+
+    workbook = load_workbook(BytesIO(build_excel_report(result, params=_params("20240101"))))
+
+    assert "回测口径" in workbook.sheetnames
+    method_values = [row[1] for row in workbook["回测口径"].iter_rows(values_only=True) if row[1]]
+    assert any("动态判断" in str(value) for value in method_values)
+    assert any("前视偏差" in str(value) for value in method_values)
+    headers = [cell.value for cell in workbook["交易明细"][1]]
+    assert "上市资格生效日" in headers
+    assert "状态判定日" in headers
+    assert "买入时历史名称" in headers
+
+
 def test_sweep_excel_report_exports_all_combination_details(monkeypatch):
     monkeypatch.setattr(
         exports,
@@ -143,6 +164,7 @@ def test_sweep_excel_report_exports_all_combination_details(monkeypatch):
     assert "所选剔除日志" not in workbook.sheetnames
     assert "所选收益曲线" not in workbook.sheetnames
     assert "所选基准对比" not in workbook.sheetnames
+    assert "回测口径" in workbook.sheetnames
 
 
 def test_sweep_excel_report_ranking_headers_are_chinese():

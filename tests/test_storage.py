@@ -173,6 +173,118 @@ def test_load_bundle_does_not_attach_global_latest_adj_factor(tmp_path, monkeypa
     assert "latest_adj_factor" not in bundle.prices.columns
 
 
+def test_load_bundle_includes_delist_date_and_historical_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    storage.upsert_table(
+        "stock_basic",
+        pd.DataFrame(
+            [{"ts_code": "000001.SZ", "name": "A", "list_date": "20200101", "delist_date": "20240103"}]
+        ),
+        ["ts_code"],
+    )
+    storage.upsert_table(
+        "namechange",
+        pd.DataFrame(
+            [{"ts_code": "000001.SZ", "name": "*ST A", "start_date": "20240101", "end_date": "20240103"}]
+        ),
+        ["ts_code", "start_date", "name"],
+    )
+    storage.record_sync_progress("namechange", "000001.SZ", "20240101", "20240131", 1)
+
+    bundle = storage.load_bundle("20240101", "20240131")
+
+    assert bundle.stock_basic.loc[0, "delist_date"] == "20240103"
+    assert bundle.namechange.loc[0, "name"] == "*ST A"
+    assert bundle.historical_name_complete
+
+
+def test_load_bundle_marks_completed_empty_namechange_sync_as_covered(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    storage.upsert_table(
+        "stock_basic",
+        pd.DataFrame([{"ts_code": "000001.SZ", "list_date": "20200101"}]),
+        ["ts_code"],
+    )
+    storage.record_sync_progress("namechange", "000001.SZ", "20240101", "20240131", 0)
+
+    bundle = storage.load_bundle("20240101", "20240131")
+
+    assert bundle.namechange.empty
+    assert bundle.historical_name_complete
+
+
+def test_load_bundle_marks_partial_namechange_sync_as_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    storage.upsert_table(
+        "stock_basic",
+        pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "list_date": "20200101"},
+                {"ts_code": "000002.SZ", "list_date": "20200101"},
+            ]
+        ),
+        ["ts_code"],
+    )
+    storage.record_sync_progress("namechange", "000001.SZ", "20240101", "20240131", 1)
+
+    bundle = storage.load_bundle("20240101", "20240131")
+
+    assert not bundle.historical_name_complete
+
+
+def test_annual_status_reports_historical_name_sync_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    storage.upsert_table(
+        "namechange",
+        pd.DataFrame([{"ts_code": "000001.SZ", "name": "A", "start_date": "20240101"}]),
+        ["ts_code", "start_date", "name"],
+    )
+    storage.append_update_log("namechange", "20240101", "20240131", 1)
+
+    report = storage.annual_data_status_report()
+
+    assert report["namechange"]["status"] == "完成"
+    assert report["namechange"]["row_count"] == 1
+
+
+def test_coverage_does_not_expect_rows_after_stock_delists(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    storage.upsert_table(
+        "trade_cal",
+        pd.DataFrame(
+            [
+                {"exchange": "SSE", "cal_date": "20240102", "is_open": "1"},
+                {"exchange": "SSE", "cal_date": "20240103", "is_open": "1"},
+            ]
+        ),
+        ["exchange", "cal_date"],
+    )
+    storage.upsert_table(
+        "stock_basic",
+        pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "list_date": "20200101"},
+                {"ts_code": "000002.SZ", "list_date": "20200101", "delist_date": "20240102"},
+            ]
+        ),
+        ["ts_code"],
+    )
+    daily_rows = pd.DataFrame(
+        [
+            {"ts_code": "000001.SZ", "trade_date": "20240102", "close": 10.0},
+            {"ts_code": "000002.SZ", "trade_date": "20240102", "close": 9.0},
+            {"ts_code": "000001.SZ", "trade_date": "20240103", "close": 10.1},
+        ]
+    )
+    storage.upsert_table("prices", daily_rows, ["ts_code", "trade_date"])
+    storage.upsert_table("daily_basic", daily_rows, ["ts_code", "trade_date"])
+
+    report = storage.data_coverage_report("20240102", "20240103")
+
+    assert report["summary"]["完整度估算"].tolist() == ["100.0%", "100.0%"]
+    assert report["incomplete_dates"].empty
+
+
 def test_missing_sync_intervals_merges_successful_ranges(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
     storage.record_sync_progress("income", "000001.SZ", "20240101", "20240131", 2)
@@ -611,6 +723,30 @@ def test_backtest_readiness_report_flags_failed_financial_item(tmp_path, monkeyp
     assert report["overall_status"] == "需补齐"
     assert financial["状态"] == "需补齐"
     assert "失败股票 1" in financial["缺口/风险"]
+
+
+def test_backtest_readiness_does_not_expect_financials_for_pre_range_delisted_stock(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.duckdb")
+    _seed_complete_daily_data()
+    storage.upsert_table(
+        "stock_basic",
+        pd.DataFrame(
+            [{"ts_code": "000099.SZ", "name": "退市样本", "list_date": "20200101", "delist_date": "20231231"}]
+        ),
+        ["ts_code"],
+    )
+    for code in ["000001.SZ", "000002.SZ"]:
+        storage.record_sync_progress("prices", code, "20240102", "20240104", 3)
+        storage.record_sync_progress("fina_indicator", code, "20240102", "20240104", 1)
+    for trade_date in ["20240102", "20240103", "20240104"]:
+        storage.record_sync_progress("daily_basic", trade_date, "20240102", "20240104", 2)
+
+    report = storage.backtest_readiness_report("20240102", "20240104")
+    financial = report["required"][report["required"]["数据"] == "财务指标"].iloc[0]
+
+    assert "同步记录 2/2" in financial["完成度"]
 
 
 def test_backtest_readiness_report_marks_legacy_data_unknown(tmp_path, monkeypatch):

@@ -14,6 +14,7 @@ from strategy_tool.tushare_client import (
     fetch_daily_bundle,
     fetch_financials,
     fetch_stock_basic,
+    fetch_stock_namechanges,
     fetch_trade_cal,
 )
 from strategy_tool.sync_progress import SyncEtaClock, estimate_remaining, progress_counts
@@ -113,7 +114,7 @@ def main() -> None:
     parser.add_argument("--end", required=True, help="结束日期 YYYYMMDD")
     parser.add_argument(
         "--module",
-        choices=["all", "basic", "calendar", "daily", "financial", "financial_core", "financial_extra"],
+        choices=["all", "basic", "names", "calendar", "daily", "financial", "financial_core", "financial_extra"],
         default="all",
         help="同步模块",
     )
@@ -122,6 +123,9 @@ def main() -> None:
     if args.module in ("all", "basic"):
         print("同步股票基础信息...")
         print(fetch_stock_basic())
+    if args.module in ("all", "names"):
+        print("同步历史名称...")
+        print(fetch_stock_namechanges(args.start, args.end))
     if args.module in ("all", "calendar"):
         print("同步交易日历...")
         print(fetch_trade_cal(args.start, args.end))
