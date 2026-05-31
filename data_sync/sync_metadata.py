@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Optional
 from uuid import uuid4
@@ -56,11 +57,34 @@ DATA_COVERAGE_COLUMNS: dict[str, str] = {
     "remark": "VARCHAR",
 }
 
+FINANCIAL_UPDATE_LOG_COLUMNS: dict[str, str] = {
+    "run_id": "VARCHAR",
+    "table_name": "VARCHAR",
+    "ts_code": "VARCHAR",
+    "end_date": "VARCHAR",
+    "ann_date": "VARCHAR",
+    "disclosure_date": "VARCHAR",
+    "status": "VARCHAR",
+    "row_count": "BIGINT",
+    "error_message": "VARCHAR",
+    "updated_at": "TIMESTAMP",
+}
+
+VALIDATION_REPORT_COLUMNS: dict[str, str] = {
+    "run_id": "VARCHAR",
+    "trade_date": "VARCHAR",
+    "status": "VARCHAR",
+    "report_json": "VARCHAR",
+    "created_at": "TIMESTAMP",
+}
+
 
 def ensure_metadata_tables(conn) -> None:
     _ensure_table(conn, "update_log", UPDATE_LOG_COLUMNS)
     _ensure_table(conn, "sync_progress", SYNC_PROGRESS_COLUMNS)
     _ensure_table(conn, "data_coverage", DATA_COVERAGE_COLUMNS)
+    _ensure_table(conn, "financial_update_log", FINANCIAL_UPDATE_LOG_COLUMNS)
+    _ensure_table(conn, "validation_report", VALIDATION_REPORT_COLUMNS)
 
 
 def write_update_log(
@@ -219,6 +243,73 @@ def write_data_coverage(
     )
 
 
+def write_financial_update_log(
+    conn,
+    *,
+    table_name: str,
+    ts_code: str,
+    end_date: str,
+    ann_date: str,
+    disclosure_date: str,
+    status: str,
+    row_count: int,
+    error_message: str = "",
+    run_id: Optional[str] = None,
+) -> str:
+    ensure_metadata_tables(conn)
+    run_id = run_id or str(uuid4())
+    conn.execute(
+        """
+        INSERT INTO financial_update_log (
+            run_id, table_name, ts_code, end_date, ann_date, disclosure_date,
+            status, row_count, error_message, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            run_id,
+            table_name,
+            ts_code,
+            end_date,
+            ann_date,
+            disclosure_date,
+            status,
+            int(row_count or 0),
+            error_message or "",
+            datetime.now(),
+        ],
+    )
+    return run_id
+
+
+def write_validation_report(
+    conn,
+    *,
+    trade_date: str,
+    status: str,
+    report: dict[str, object],
+    run_id: Optional[str] = None,
+) -> str:
+    ensure_metadata_tables(conn)
+    run_id = run_id or str(uuid4())
+    conn.execute(
+        """
+        INSERT INTO validation_report (
+            run_id, trade_date, status, report_json, created_at
+        )
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            run_id,
+            trade_date,
+            status,
+            json.dumps(report, ensure_ascii=False, default=str),
+            datetime.now(),
+        ],
+    )
+    return run_id
+
+
 def _ensure_table(conn, table_name: str, columns: dict[str, str]) -> None:
     if not _table_exists(conn, table_name):
         columns_sql = ", ".join(
@@ -266,4 +357,3 @@ def _table_columns(conn, table_name: str) -> set[str]:
 
 def _quote_identifier(name: str) -> str:
     return f'"{name.replace(chr(34), chr(34) * 2)}"'
-
