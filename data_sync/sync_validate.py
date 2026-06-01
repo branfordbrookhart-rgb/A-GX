@@ -7,6 +7,7 @@ from uuid import uuid4
 from strategy_tool.storage import BENCHMARK_INDEXES
 
 from .sync_metadata import ensure_metadata_tables, write_validation_report
+from .tushare_client import ensure_tushare_client
 
 
 PRIMARY_KEYS = {
@@ -243,7 +244,8 @@ def _validation_disclosures(conn, days: int, pro) -> list[dict[str, str]]:
         datetime.strptime(end_date, "%Y%m%d") - timedelta(days=max(1, int(days)) - 1)
     ).strftime("%Y%m%d")
     if pro is not None:
-        df = pro.disclosure_date(start_date=start_date, end_date=end_date)
+        client = ensure_tushare_client(pro, conn=conn)
+        df = client.query("disclosure_date", start_date=start_date, end_date=end_date)
         if df is not None and not df.empty:
             return [
                 {

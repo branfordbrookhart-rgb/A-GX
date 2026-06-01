@@ -78,6 +78,18 @@ VALIDATION_REPORT_COLUMNS: dict[str, str] = {
     "created_at": "TIMESTAMP",
 }
 
+DISCLOSURE_DATE_RECORD_COLUMNS: dict[str, str] = {
+    "ts_code": "VARCHAR",
+    "ann_date": "VARCHAR",
+    "end_date": "VARCHAR",
+    "pre_date": "VARCHAR",
+    "actual_date": "VARCHAR",
+    "modify_date": "VARCHAR",
+    "query_type": "VARCHAR",
+    "query_date": "VARCHAR",
+    "updated_at": "TIMESTAMP",
+}
+
 
 def ensure_metadata_tables(conn) -> None:
     _ensure_table(conn, "update_log", UPDATE_LOG_COLUMNS)
@@ -85,6 +97,7 @@ def ensure_metadata_tables(conn) -> None:
     _ensure_table(conn, "data_coverage", DATA_COVERAGE_COLUMNS)
     _ensure_table(conn, "financial_update_log", FINANCIAL_UPDATE_LOG_COLUMNS)
     _ensure_table(conn, "validation_report", VALIDATION_REPORT_COLUMNS)
+    _ensure_table(conn, "disclosure_date_records", DISCLOSURE_DATE_RECORD_COLUMNS)
 
 
 def write_update_log(

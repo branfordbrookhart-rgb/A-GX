@@ -5,7 +5,7 @@ import pytest
 
 from data_sync.sync_metadata import ensure_metadata_tables, write_data_coverage
 from data_sync.sync_validate import check_data_exists
-from data_sync.tushare_client import sync_daily_basic_trade_date
+from data_sync.tushare_client import TushareClient, sync_daily_basic_trade_date
 from data_sync.upsert import upsert_dataframe
 
 
@@ -165,6 +165,68 @@ def test_sync_daily_basic_trade_date_skips_second_run(conn):
         """
     ).fetchall()
     assert coverage == [("trade_date:20240102", "success", 1)]
+
+
+def test_tushare_client_retries_frequency_limit_and_logs(conn):
+    class FakePro:
+        def __init__(self):
+            self.calls = 0
+
+        def daily_basic(self, **kwargs):
+            self.calls += 1
+            raise RuntimeError("接口 daily_basic 频率超限 200次/分钟")
+
+    sleeps = []
+    client = TushareClient(
+        FakePro(),
+        conn=conn,
+        max_calls_per_minute=120,
+        sleep_func=sleeps.append,
+        monotonic_func=lambda: 1.0,
+    )
+
+    with pytest.raises(RuntimeError):
+        client.query("daily_basic", ts_code="", trade_date="20240102")
+
+    assert sleeps == [60.0, 60.0, 60.0]
+    logs = conn.execute(
+        """
+        SELECT table_name, status, error_message
+        FROM update_log
+        WHERE table_name = 'daily_basic'
+        ORDER BY started_at
+        """
+    ).fetchall()
+    assert [row[1] for row in logs] == ["retry", "retry", "retry", "failed"]
+    assert "频率超限" in logs[-1][2]
+
+
+def test_tushare_client_waits_before_exceeding_minute_limit():
+    class FakePro:
+        def __init__(self):
+            self.calls = 0
+
+        def daily(self, **kwargs):
+            self.calls += 1
+            return pd.DataFrame([{"trade_date": kwargs["trade_date"]}])
+
+    current_time = [0.0, 0.0, 1.0, 60.0, 60.0]
+
+    def monotonic():
+        return current_time.pop(0) if current_time else 2.0
+
+    sleeps = []
+    client = TushareClient(
+        FakePro(),
+        max_calls_per_minute=1,
+        sleep_func=sleeps.append,
+        monotonic_func=monotonic,
+    )
+
+    client.query("daily", trade_date="20240102")
+    client.query("daily", trade_date="20240103")
+
+    assert sleeps == [59.0]
 
 
 def _table_exists(conn, table_name: str) -> bool:

@@ -15,7 +15,7 @@ from .sync_metadata import (
     write_update_log,
 )
 from .sync_validate import check_data_exists
-from .tushare_client import pro_api
+from .tushare_client import ensure_tushare_client, pro_api
 from .upsert import upsert_dataframe
 
 
@@ -30,7 +30,7 @@ def sync_market_daily(
     pro=None,
 ) -> dict[str, object]:
     ensure_metadata_tables(conn)
-    client = pro or pro_api(token)
+    client = ensure_tushare_client(pro or pro_api(token), conn=conn)
     target_date = str(trade_date or _latest_trade_date(conn, client))
     run_id = str(uuid4())
     result: dict[str, object] = {"run_id": run_id, "trade_date": target_date, "items": {}}
@@ -83,7 +83,7 @@ def sync_market_daily(
         MARKET_DAILY_TYPE,
         f"trade_date:{target_date}",
         {"trade_date": target_date},
-        lambda: client.daily_basic(ts_code="", trade_date=target_date),
+        lambda: client.query("daily_basic", ts_code="", trade_date=target_date),
         ["ts_code", "trade_date"],
         run_id,
         item_key=target_date,
@@ -267,13 +267,14 @@ def _latest_trade_date(conn, client) -> str:
 
 
 def _fetch_trade_cal(client, year: str) -> pd.DataFrame:
-    return client.trade_cal(exchange="SSE", start_date=f"{year}0101", end_date=f"{year}1231")
+    return client.query("trade_cal", exchange="SSE", start_date=f"{year}0101", end_date=f"{year}1231")
 
 
 def _fetch_stock_basic(client) -> pd.DataFrame:
     frames = []
     for status in ("L", "D", "P"):
-        df = client.stock_basic(
+        df = client.query(
+            "stock_basic",
             exchange="",
             list_status=status,
             fields="ts_code,symbol,name,area,industry,market,list_date,delist_date,list_status",
@@ -284,12 +285,12 @@ def _fetch_stock_basic(client) -> pd.DataFrame:
 
 
 def _fetch_prices(client, trade_date: str) -> pd.DataFrame:
-    daily = client.daily(trade_date=trade_date)
+    daily = client.query("daily", trade_date=trade_date)
     daily = daily if isinstance(daily, pd.DataFrame) else pd.DataFrame()
     if daily.empty:
         return daily
-    adj = client.adj_factor(ts_code="", trade_date=trade_date)
-    limits = client.stk_limit(trade_date=trade_date)
+    adj = client.query("adj_factor", ts_code="", trade_date=trade_date)
+    limits = client.query("stk_limit", trade_date=trade_date)
     merged = daily.copy()
     if _has_merge_keys(adj):
         merged = merged.merge(adj, on=["ts_code", "trade_date"], how="left")
@@ -304,7 +305,7 @@ def _fetch_prices(client, trade_date: str) -> pd.DataFrame:
 
 
 def _fetch_index_prices(client, code: str, trade_date: str) -> pd.DataFrame:
-    df = client.index_daily(ts_code=code, start_date=trade_date, end_date=trade_date)
+    df = client.query("index_daily", ts_code=code, start_date=trade_date, end_date=trade_date)
     df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
     if not df.empty and "ts_code" not in df.columns:
         df["ts_code"] = code
@@ -338,7 +339,7 @@ def _sync_namechanges(conn, client, trade_date: str, run_id: str) -> dict[str, o
             )
             continue
         try:
-            df = client.namechange(ts_code=code)
+            df = client.query("namechange", ts_code=code)
             df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
             if not df.empty:
                 result = upsert_dataframe(

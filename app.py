@@ -12,12 +12,15 @@ from strategy_tool.calculations import annualized_return
 from strategy_tool.backtest import run_backtest, run_decomposition
 from strategy_tool.cycle_trading import run_cycle_trading
 from strategy_tool.config import (
+    DB_PATH,
     clear_sync_pause,
+    ensure_app_dirs,
     get_tushare_token,
     is_sync_paused,
     request_sync_pause,
     save_tushare_token,
 )
+from data_sync.sync_financial_incremental import sync_financial_incremental
 from strategy_tool.display import (
     EQUITY_COLUMN_LABELS,
     FUNNEL_COLUMN_LABELS,
@@ -1599,6 +1602,8 @@ def render_data_page() -> None:
     end_date = _date_input(col2, "同步结束日期", year_start, key="sync_end")
     sync_start = _date_value(start_date)
     sync_end = _date_value(end_date)
+    disclosure_query_days = _inclusive_date_count(sync_start, sync_end)
+    estimated_disclosure_requests = disclosure_query_days * 2
     if not get_tushare_token():
         st.warning("请先在设置页保存 Tushare token。")
 
@@ -1612,9 +1617,19 @@ def render_data_page() -> None:
     if is_sync_paused():
         st.warning("同步暂停请求已生效。正在运行的任务会在当前接口请求结束后暂停。")
 
-    st.caption("核心财务 = 财务指标 + 利润表；扩展财务 = 资产负债表 + 现金流量表。")
+    st.caption("核心财务增量 = 财务指标 + 利润表 + 现金流量表；资产负债表仅在显式勾选时同步。")
+    if disclosure_query_days > 30:
+        st.warning(
+            "本次 disclosure_date 查询区间较长，预计请求次数为："
+            f"天数 × 2，即 {disclosure_query_days} 天 × 2 = {estimated_disclosure_requests}。"
+            "系统将自动限速，耗时可能较长。"
+        )
+        if estimated_disclosure_requests > 180:
+            st.info("预计请求次数超过 180，系统会慢速顺序执行，不并发请求。")
+    include_balancesheet = st.checkbox("增量同步时同时包含资产负债表", value=False)
+    confirm_large_incremental = st.checkbox("确认执行超过 1000 项的大型增量任务", value=False)
 
-    c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
+    c1, c2, c3, c4, c5 = st.columns(5)
     if c1.button("同步基础信息", use_container_width=True):
         _run_sync("基础信息", lambda: fetch_stock_basic())
     if c2.button("同步交易日历", use_container_width=True):
@@ -1623,22 +1638,27 @@ def render_data_page() -> None:
         _run_sync("历史名称", lambda: fetch_stock_namechanges(sync_start, sync_end))
     if c4.button("同步日线数据", use_container_width=True):
         _run_daily_sync(sync_start, sync_end)
-    if c5.button("同步核心财务", use_container_width=True):
-        _run_financial_sync(
-            sync_start,
-            sync_end,
-            tables=("fina_indicator", "income"),
-            label="核心财务数据",
-        )
-    if c6.button("补齐扩展财务", use_container_width=True):
-        _run_financial_sync(
-            sync_start,
-            sync_end,
-            tables=("balancesheet", "cashflow"),
-            label="扩展财务数据",
-        )
-    if c7.button("同步指数行情", use_container_width=True):
+    if c5.button("同步指数行情", use_container_width=True):
         _run_index_sync(sync_start, sync_end)
+
+    st.warning(
+        "历史财务全量补齐会按全市场股票逐个下载财务表，耗时很长，只适合初始化数据库或历史补全，"
+        "不适合每日模拟盘更新。"
+    )
+    f1, f2 = st.columns(2)
+    if f1.button("按披露日期增量同步核心财务", use_container_width=True):
+        _run_financial_incremental_sync(
+            sync_start,
+            sync_end,
+            include_balancesheet=include_balancesheet,
+            confirm_large_task=confirm_large_incremental,
+        )
+    if f2.button("历史财务全量补齐", use_container_width=True):
+        _run_financial_sync(
+            sync_start,
+            sync_end,
+            label="历史财务全量补齐",
+        )
 
 
     st.caption(
@@ -1882,6 +1902,121 @@ def _run_financial_sync(
         st.error(f"{label}同步失败：{exc}")
 
 
+def _run_financial_incremental_sync(
+    start_date: str,
+    end_date: str,
+    include_balancesheet: bool = False,
+    confirm_large_task: bool = False,
+) -> None:
+    progress_bar = st.progress(0.0, text="准备按披露日期同步核心财务...")
+    status = st.empty()
+    metric_cols = st.columns(6)
+    disclosure_metric = metric_cols[0].empty()
+    stock_metric = metric_cols[1].empty()
+    task_metric = metric_cols[2].empty()
+    success_metric = metric_cols[3].empty()
+    skipped_metric = metric_cols[4].empty()
+    failed_metric = metric_cols[5].empty()
+
+    def render_progress(event: Dict[str, Any]) -> None:
+        total = int(event.get("tasks_total") or event.get("total") or 0)
+        completed = int(event.get("tasks_completed") or event.get("completed") or 0)
+        progress_value = completed / total if total else 0.0
+        progress_value = min(max(progress_value, 0.0), 1.0)
+        phase = str(event.get("phase") or "sync")
+        message = str(event.get("message") or "")
+        item = event.get("item")
+        item_text = f"；当前：{item}" if item else ""
+
+        progress_bar.progress(
+            progress_value,
+            text=f"按披露日期增量同步核心财务 · {completed}/{total}",
+        )
+        status.info(
+            f"{phase}{item_text}；{message}".rstrip("；")
+        )
+        disclosure_metric.metric("披露记录", int(event.get("disclosures") or 0))
+        stock_metric.metric("去重股票", int(event.get("unique_stocks") or 0))
+        task_metric.metric("待更新任务", total)
+        success_metric.metric("已成功", int(event.get("tasks_success") or 0))
+        skipped_metric.metric("已跳过", int(event.get("tasks_skipped") or 0))
+        failed_metric.metric("失败", int(event.get("tasks_failed") or 0))
+
+    try:
+        ensure_app_dirs()
+        import duckdb
+
+        with duckdb.connect(str(DB_PATH)) as conn:
+            result = sync_financial_incremental(
+                conn,
+                start_date=start_date,
+                end_date=end_date,
+                include_balancesheet=include_balancesheet,
+                progress=render_progress,
+                confirm_large_task=confirm_large_task,
+            )
+        render_progress(result)
+        _render_financial_disclosure_debug(result)
+        status_value = result.get("status")
+        if status_value == "empty":
+            st.info("该区间未查询到披露记录，请检查 disclosure_date 查询参数。")
+        elif status_value in {"blocked_large_task", "blocked_full_market_like"}:
+            st.error(str(result.get("message") or "增量同步已停止。"))
+        elif status_value == "paused":
+            st.warning("同步已暂停。")
+        else:
+            progress_bar.progress(1.0, text="按披露日期增量同步核心财务完成")
+            _render_sync_result_summary(
+                "按披露日期增量同步核心财务完成",
+                result,
+                detail=(
+                    f"披露记录 {int(result.get('disclosures') or 0)}；"
+                    f"去重股票 {int(result.get('unique_stocks') or 0)}；"
+                    f"待更新任务 {int(result.get('tasks_total') or 0)}；"
+                    f"成功 {int(result.get('tasks_success') or 0)} / "
+                    f"跳过 {int(result.get('tasks_skipped') or 0)} / "
+                    f"失败 {int(result.get('tasks_failed') or 0)}"
+                ),
+            )
+    except Exception as exc:
+        st.error(f"按披露日期增量同步核心财务失败：{exc}")
+
+
+def _render_financial_disclosure_debug(result: Dict[str, Any]) -> None:
+    debug = result.get("disclosure_debug")
+    if not isinstance(debug, dict):
+        return
+    with st.expander("disclosure_date 调试输出", expanded=True):
+        st.caption(
+            f"查询日期区间：{debug.get('query_start_date') or result.get('start_date')} - "
+            f"{debug.get('query_end_date') or result.get('end_date')}"
+        )
+        metric_cols = st.columns(4)
+        metric_cols[0].metric("查询天数", int(debug.get("query_days") or 0))
+        metric_cols[1].metric("总请求次数", int(debug.get("total_requests") or 0))
+        metric_cols[2].metric("实际命中记录数", int(debug.get("raw_hit_records") or 0))
+        metric_cols[3].metric("最终任务数", int(debug.get("final_tasks_total") or result.get("tasks_total") or 0))
+        detail_cols = st.columns(4)
+        detail_cols[0].metric("actual_date 请求次数", int(debug.get("actual_date_requests") or 0))
+        detail_cols[1].metric("ann_date 请求次数", int(debug.get("ann_date_requests") or 0))
+        detail_cols[2].metric("actual_date 查询命中", int(debug.get("actual_date_hits") or 0))
+        detail_cols[3].metric("去重披露记录", int(debug.get("unique_disclosures") or 0))
+        st.caption(f"ann_date 查询命中：{int(debug.get('ann_date_hits') or 0)}；缓存命中：{int(debug.get('cache_hits') or 0)}")
+
+        fallback_periods = debug.get("fallback_report_periods") or []
+        if fallback_periods:
+            st.caption(f"兜底报告期：{', '.join(str(value) for value in fallback_periods)}")
+
+        sample_records = debug.get("sample_records") or []
+        if sample_records:
+            st.caption("前20条披露记录")
+            st.dataframe(
+                pd.DataFrame(sample_records, columns=["ts_code", "end_date", "ann_date", "actual_date"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
 def _run_index_sync(start_date: str, end_date: str) -> None:
     try:
         with st.spinner("正在同步指数行情..."):
@@ -2049,6 +2184,12 @@ def _clamp_date(value) -> date:
 
 def _date_value(value) -> str:
     return pd.to_datetime(value).strftime("%Y%m%d")
+
+
+def _inclusive_date_count(start: str, end: str) -> int:
+    start_date = pd.to_datetime(start, format="%Y%m%d")
+    end_date = pd.to_datetime(end, format="%Y%m%d")
+    return max(0, int((end_date - start_date).days) + 1)
 
 
 def _display_date(value: str) -> str:
